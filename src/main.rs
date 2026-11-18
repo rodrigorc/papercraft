@@ -4,7 +4,7 @@ use cgmath::{Deg, Rad, Vector3, prelude::*};
 use easy_imgui_window::{
     EventLoopExt, LocalProxy,
     easy_imgui::{
-        self as imgui, Color, ColorEditFlags, FontAndSize, MouseButton, TextureRef,
+        self as imgui, Color, ColorEditFlags, DrawFlags, FontAndSize, MouseButton, TextureRef,
         TextureUniqueId, Vector2, id, lbl, lbl_id, vec2,
     },
     easy_imgui_renderer::{
@@ -17,6 +17,7 @@ use easy_imgui_window::{
     },
     winit,
 };
+use fxhash::FxHashMap;
 use image::{EncodableLayout, GenericImage, GenericImageView, Pixel};
 use std::{
     io::Read,
@@ -63,7 +64,7 @@ use paper::{
     formats::{export_model_file, import_model_file},
 };
 use util_3d::{Matrix3, Point2};
-use util_gl::{UniformQuad, Uniforms2D, Uniforms2DDash, Uniforms3D};
+use util_gl::{UniformQuad, Uniforms2D, Uniforms2DDash, Uniforms3D, Uniforms3DLine};
 
 use clap::Parser;
 
@@ -219,6 +220,7 @@ impl easy_imgui_window::Application for Box<GlobalContext> {
             gl_fixs,
             gl_model,
             gl_view,
+            font_glyph_inv_map: FxHashMap::default(),
             font_default: imgui::FontId::default(),
             font_default_size: 1.0,
             font_big_size: 1.0,
@@ -531,11 +533,36 @@ struct ConfirmableAction {
     action: MenuAction,
 }
 
+struct FontGlyphInvMap {
+    custom: u16,
+    map: FxHashMap<ttf_subset::GlyphId, u16>,
+}
+
+impl Default for FontGlyphInvMap {
+    fn default() -> Self {
+        FontGlyphInvMap {
+            custom: 0xe000,
+            map: FxHashMap::default(),
+        }
+    }
+}
+impl FontGlyphInvMap {
+    fn unmap_glyph(&mut self, glyph_id: ttf_subset::GlyphId) -> u16 {
+        let entry = self.map.entry(glyph_id);
+        *entry.or_insert_with(|| {
+            let c = self.custom;
+            self.custom += 1;
+            c
+        })
+    }
+}
+
 struct GlobalContext {
     config: config::Config,
     gl_fixs: GlFixedObjects,
     gl_model: GlModel,
     gl_view: GlView,
+    font_glyph_inv_map: FxHashMap<imgui::FontId, FontGlyphInvMap>,
     font_default: imgui::FontId,
     font_default_size: f32,
     font_big_size: f32,
@@ -2518,7 +2545,7 @@ impl GlobalContext {
                     draw_list.path_line_to(p1 - p + v1);
                     draw_list.path_line_to(p1 + p + v1);
                     draw_list.path_line_to(p0 + p + v0);
-                    draw_list.path_fill_convex(c);
+                    draw_list.path_fill_convex(c, DrawFlags::RoundAll);
                     draw_list.add_circle_filled(if sel0 { p0 } else { p1 }, 10.0, c, 0);
                 }
             });
@@ -3219,8 +3246,7 @@ impl GlobalContext {
             render_scene(
                 &self.gl_fixs,
                 &trans_scene,
-                /* view_size */
-                vec2(1.0, 1.0), // this is to compute the line width, not used in thumbnails
+                /* view_size */ None,
                 /* show_textures */ true,
                 &self.gl_model,
                 &gl_view,
@@ -3363,16 +3389,26 @@ impl GlobalContext {
     }
 
     /// Prepares the document and rebuilds the GL objects for a render.
-    fn rebuild_views(&mut self, rebuild: RebuildFlags, text_builder: &impl TextBuilder) {
+    fn prepare_render(&mut self, ui: &Ui, rebuild: RebuildFlags) {
         self.data.prepare_render(rebuild);
+
         let inputs = self.data.render_inputs();
         if rebuild.contains(RebuildFlags::PAGES) {
             self.gl_view.pages_rebuild(&inputs);
         }
         if rebuild.contains(RebuildFlags::PAPER) {
+            let text_helper = TextHelper {
+                ui,
+                font_id: self.font_default,
+                font_render_size: self.font_render_size,
+                font_glyph_inv_map: self
+                    .font_glyph_inv_map
+                    .entry(self.font_default)
+                    .or_default(),
+            };
             self.gl_view.paper_rebuild(
                 &inputs,
-                text_builder,
+                text_helper,
                 rebuild.contains(RebuildFlags::SHOW_TEXTS),
             );
         }
@@ -3383,21 +3419,12 @@ impl GlobalContext {
             self.gl_view.scene_edge_rebuild(&inputs, &self.gl_model);
         }
     }
-
-    fn pre_render_flags(&mut self, ui: &Ui, rebuild: RebuildFlags) {
-        let text_helper = TextHelper {
-            ui,
-            font_id: self.font_default,
-            font_render_size: self.font_render_size,
-        };
-        self.rebuild_views(rebuild, &text_helper);
-    }
 }
 
 fn render_scene(
     gl_fixs: &GlFixedObjects,
     trans_scene: &Transformation3D,
-    view_size: Vector2,
+    view_size: Option<Vector2>,
     show_textures: bool,
     gl_model: &GlModel,
     gl_view: &GlView,
@@ -3413,8 +3440,8 @@ fn render_scene(
         lights: [light0, light1],
         tex: 0,
         texturize: 0,
-        view_size,
     };
+    let uline = view_size.map(|view_size| Uniforms3DLine { view_size });
     unsafe {
         gl.enable(glow::BLEND);
         gl.enable(glow::DEPTH_TEST);
@@ -3439,14 +3466,16 @@ fn render_scene(
             glow::TRIANGLES,
         );
 
-        gl_fixs.prg_scene_line.draw(
-            &u,
-            (
-                &gl_model.scene_vertices_edge,
-                &gl_view.scene_vertices_edge_status,
-            ),
-            glow::TRIANGLES,
-        );
+        if view_size.is_some() {
+            gl_fixs.prg_scene_line.draw(
+                (&u, &uline),
+                (
+                    &gl_model.scene_vertices_edge,
+                    &gl_view.scene_vertices_edge_status,
+                ),
+                glow::TRIANGLES,
+            );
+        }
 
         gl.bind_vertex_array(None);
     }
@@ -4092,7 +4121,7 @@ impl imgui::UiBuilder for Box<GlobalContext> {
             }
         }
 
-        self.pre_render_flags(ui, self.rebuild);
+        self.prepare_render(ui, self.rebuild);
     }
     fn pre_render(&mut self, imgui: &mut imgui::CurrentContext<'_>) {
         if self.rebuild.intersects(RebuildFlags::ANY_REDRAW_SCENE) {
@@ -4124,7 +4153,7 @@ impl imgui::UiBuilder for Box<GlobalContext> {
             render_scene(
                 &self.gl_fixs,
                 &self.data.ui.trans_scene,
-                self.sz_scene / (2.0 * scale),
+                Some(self.sz_scene / (2.0 * scale)),
                 self.data.ui.show_textures,
                 &self.gl_model,
                 &self.gl_view,
@@ -4223,19 +4252,12 @@ struct TextHelper<'a> {
     ui: &'a Ui,
     font_id: imgui::FontId,
     font_render_size: f32,
+    font_glyph_inv_map: &'a mut FontGlyphInvMap,
 }
 
-trait TextBuilder {
+impl TextHelper<'_> {
     fn make_text(
-        &self,
-        p: &PrintableText,
-        vs: &mut Vec<(TextureUniqueId, Vec<util_gl::MVertexText>)>,
-    );
-}
-
-impl TextBuilder for TextHelper<'_> {
-    fn make_text(
-        &self,
+        &mut self,
         pt: &PrintableText,
         vs: &mut Vec<(TextureUniqueId, Vec<util_gl::MVertexText>)>,
     ) {
@@ -4248,13 +4270,8 @@ impl TextBuilder for TextHelper<'_> {
         let atlas_font_scale = ttf.legacy_scaler(self.font_render_size);
 
         let mut x = 0.0;
-        let width = || {
-            font_scale.scale(ttf_subset::measure_text(
-                &pt.text,
-                ttf,
-                ttf_subset::LigatureSource::default(),
-            ))
-        };
+        let liga_source = ttf_subset::LigatureSource::default();
+        let width = || font_scale.scale(ttf_subset::measure_text(&pt.text, ttf, liga_source));
         let x_offset = match pt.align {
             TextAlign::Near => 0.0,
             TextAlign::Center => -width() / 2.0,
@@ -4272,21 +4289,21 @@ impl TextBuilder for TextHelper<'_> {
             * Matrix3::from_scale(font_scale.factor() / atlas_font_scale.factor())
             ;
 
-        //let mut custom = 0xe000;
-        let glyphs =
-            ttf_subset::encode_glyphs(&pt.text, ttf, ttf_subset::LigatureSource::default(), None);
+        let glyphs = ttf_subset::encode_glyphs(&pt.text, ttf, liga_source, None);
         let mut prev_glyph_id = None;
         for glyph_id in glyphs {
             let c = match ttf.unmap_glyph(glyph_id) {
                 Some(ttf_subset::Char(c)) => c,
-                None => continue,
-                /*
-                // TODO: add_remap_codepoint_to_glyph is not available yet
-                let ff = self.ui.get_font(self.font_id);
-                ff.add_remap_codepoint_to_glyph(char::from_u32(custom as u32).unwrap(), 0, g.0 as i32);
-                custom += 1;
-                custom - 1
-                */
+                None => {
+                    let custom_c = self.font_glyph_inv_map.unmap_glyph(glyph_id);
+                    let ff = self.ui.get_font(self.font_id);
+                    ff.add_remap_codepoint_to_glyph(
+                        char::from_u32(u32::from(custom_c)).unwrap(),
+                        0,
+                        glyph_id.0 as i32,
+                    );
+                    custom_c
+                }
             };
             let glyph = baked_font.find_glyph(char::try_from(c as u32).unwrap());
             let unique_id = self.ui.io().font_atlas().current_texture_unique_id();

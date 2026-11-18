@@ -15,6 +15,8 @@ uniform! {
         pub mnormal: Matrix3,
         pub tex: i32,
         pub texturize: i32,
+    }
+    pub struct Uniforms3DLine {
         pub view_size: Vector2,
     }
     pub struct Uniforms2D {

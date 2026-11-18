@@ -61,13 +61,13 @@ opener = { version = "0.9.0", default-features = false }
 maybe-owned = { version = "0.3", features = ["serde"] }
 tr = { version = "0.1.10", default-features = false }
 
-lopdf = "0.46.0"
+lopdf = "0.48.0"
 time = { version = "0.3", features = ["local-offset"] }
 
-easy-imgui-window =  "0.24.0"
+easy-imgui-window =  "0.26.0"
 # shouldn't be needed
-easy-imgui-renderer =  "0.24.0"
-easy-imgui-filechooser = { version = "0.5", features = ["tr"] }
+easy-imgui-renderer =  "0.26.0"
+easy-imgui-filechooser = { version = "0.6", features = ["tr"] }
 
 sys-locale = "0.3"
 directories = "6"

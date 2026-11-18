@@ -946,7 +946,7 @@ impl Papercraft {
         }
 
         let mut islands: Vec<_> = self.islands.values_mut().collect();
-        islands.sort_by_key(|island| island.order); //TODO
+        islands.sort_by_key(|island| island.order);
 
         let mut island_name = Vec::new();
         // assign labels in the order islands are indexed as

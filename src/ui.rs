@@ -15,7 +15,7 @@ use fxhash::{FxHashMap, FxHashSet};
 use image::DynamicImage;
 
 use crate::{
-    FONT_SIZE, MPLUS_FONT_TTF, TextBuilder,
+    FONT_SIZE, MPLUS_FONT_TTF, TextHelper,
     paper::{IslandOrder, MoveInOrderDirection},
 };
 use crate::{
@@ -1312,7 +1312,7 @@ impl GlView {
     pub fn paper_rebuild(
         &mut self,
         inputs: &RenderInputs,
-        text_builder: &impl TextBuilder,
+        mut text_helper: TextHelper,
         show_texts: bool,
     ) {
         let options = inputs.papercraft.options();
@@ -1396,14 +1396,14 @@ impl GlView {
                         align: TextAlign::Center,
                         text,
                     };
-                    text_builder.make_text(&t, &mut args.vertices_text);
+                    text_helper.make_text(&t, &mut args.vertices_text);
                 }
             }
 
             for (i_island, _) in inputs.papercraft.islands() {
                 // Island ids
                 let text = printable_island_name(inputs.papercraft, i_island, &args, &extra);
-                text_builder.make_text(&text, &mut args.vertices_text);
+                text_helper.make_text(&text, &mut args.vertices_text);
             }
         }
 
@@ -1426,7 +1426,7 @@ impl GlView {
                         align: TextAlign::Near,
                         text,
                     };
-                    text_builder.make_text(&t, &mut args.vertices_text);
+                    text_helper.make_text(&t, &mut args.vertices_text);
                 }
                 if options.show_page_number {
                     let x = page_size_mm.x - margin_right;
@@ -1440,7 +1440,7 @@ impl GlView {
                         align: TextAlign::Far,
                         text,
                     };
-                    text_builder.make_text(&t, &mut args.vertices_text);
+                    text_helper.make_text(&t, &mut args.vertices_text);
                 }
             }
         }

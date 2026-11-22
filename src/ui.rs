@@ -1312,7 +1312,7 @@ impl GlView {
     pub fn paper_rebuild(
         &mut self,
         inputs: &RenderInputs,
-        mut text_helper: TextHelper,
+        text_helper: Option<TextHelper>,
         show_texts: bool,
     ) {
         let options = inputs.papercraft.options();
@@ -1374,73 +1374,75 @@ impl GlView {
         }
 
         // Draw the EdgeId?
-        if let Some(cut_info) = extra.cut_info.as_ref() {
-            let edge_id_font_size = options.edge_id_font_size * 25.4 / 72.0; // pt to mm
-            let scaler = MPLUS_FONT_TTF.scaler(edge_id_font_size);
+        if let Some(mut text_helper) = text_helper {
+            if let Some(cut_info) = extra.cut_info.as_ref() {
+                let edge_id_font_size = options.edge_id_font_size * 25.4 / 72.0; // pt to mm
+                let scaler = MPLUS_FONT_TTF.scaler(edge_id_font_size);
 
-            // Edge ids
-            if !inputs.papercraft.options().island_name_only {
-                for cut_idx in cut_info.iter().flat_map(|c| c.descriptions()) {
-                    let i_island_b = inputs.papercraft.island_by_face(cut_idx.i_face_b);
-                    let ii = inputs
-                        .papercraft
-                        .island_by_key(i_island_b)
-                        .map_or("?", |island_b| island_b.name());
-                    let text = format!("{}:{}", ii, cut_idx.id);
+                // Edge ids
+                if !inputs.papercraft.options().island_name_only {
+                    for cut_idx in cut_info.iter().flat_map(|c| c.descriptions()) {
+                        let i_island_b = inputs.papercraft.island_by_face(cut_idx.i_face_b);
+                        let ii = inputs
+                            .papercraft
+                            .island_by_key(i_island_b)
+                            .map_or("?", |island_b| island_b.name());
+                        let text = format!("{}:{}", ii, cut_idx.id);
 
-                    let pos = cut_idx.pos(scaler.scale(MPLUS_FONT_TTF.ascender()));
-                    let t = PrintableText {
-                        size: edge_id_font_size,
-                        pos,
-                        angle: cut_idx.angle,
-                        align: TextAlign::Center,
-                        text,
-                    };
-                    text_helper.make_text(&t, &mut args.vertices_text);
+                        let pos = cut_idx.pos(scaler.scale(MPLUS_FONT_TTF.ascender()));
+                        let t = PrintableText {
+                            size: edge_id_font_size,
+                            pos,
+                            angle: cut_idx.angle,
+                            align: TextAlign::Center,
+                            text,
+                        };
+                        text_helper.make_text(&t, &mut args.vertices_text);
+                    }
+                }
+
+                for (i_island, _) in inputs.papercraft.islands() {
+                    // Island ids
+                    let text = printable_island_name(inputs.papercraft, i_island, &args, &extra);
+                    text_helper.make_text(&text, &mut args.vertices_text);
                 }
             }
 
-            for (i_island, _) in inputs.papercraft.islands() {
-                // Island ids
-                let text = printable_island_name(inputs.papercraft, i_island, &args, &extra);
-                text_helper.make_text(&text, &mut args.vertices_text);
-            }
-        }
-
-        //TODO PrintableTexts duplicated here and in generate_pages???
-        if options.show_self_promotion || options.show_page_number {
-            let (_margin_top, margin_left, margin_right, margin_bottom) = options.margin;
-            let page_size_mm = Vector2::from(options.page_size);
-            let page_count = options.pages;
-            for page in 0..page_count {
-                let page_pos = options.page_position(page);
-                if options.show_self_promotion {
-                    let x = margin_left;
-                    let y = (page_size_mm.y - margin_bottom + FONT_SIZE)
-                        .min(page_size_mm.y - FONT_SIZE);
-                    let text = signature();
-                    let t = PrintableText {
-                        size: FONT_SIZE,
-                        pos: page_pos + Vector2::new(x, y),
-                        angle: Rad(0.0),
-                        align: TextAlign::Near,
-                        text,
-                    };
-                    text_helper.make_text(&t, &mut args.vertices_text);
-                }
-                if options.show_page_number {
-                    let x = page_size_mm.x - margin_right;
-                    let y = (page_size_mm.y - margin_bottom + FONT_SIZE)
-                        .min(page_size_mm.y - FONT_SIZE);
-                    let text = tr!("Page {}/{}", page + 1, page_count);
-                    let t = PrintableText {
-                        size: FONT_SIZE,
-                        pos: page_pos + Vector2::new(x, y),
-                        angle: Rad(0.0),
-                        align: TextAlign::Far,
-                        text,
-                    };
-                    text_helper.make_text(&t, &mut args.vertices_text);
+            //TODO PrintableTexts duplicated here and in generate_pages???
+            if options.show_self_promotion || options.show_page_number {
+                let (_margin_top, margin_left, margin_right, margin_bottom) = options.margin;
+                let page_size_mm = Vector2::from(options.page_size);
+                let page_count = options.pages;
+                for page in 0..page_count {
+                    let page_pos = options.page_position(page);
+                    if options.show_self_promotion {
+                        let x = margin_left;
+                        let y = (page_size_mm.y - margin_bottom + FONT_SIZE)
+                            .min(page_size_mm.y - FONT_SIZE);
+                        let text = signature();
+                        let t = PrintableText {
+                            size: FONT_SIZE,
+                            pos: page_pos + Vector2::new(x, y),
+                            angle: Rad(0.0),
+                            align: TextAlign::Near,
+                            text,
+                        };
+                        text_helper.make_text(&t, &mut args.vertices_text);
+                    }
+                    if options.show_page_number {
+                        let x = page_size_mm.x - margin_right;
+                        let y = (page_size_mm.y - margin_bottom + FONT_SIZE)
+                            .min(page_size_mm.y - FONT_SIZE);
+                        let text = tr!("Page {}/{}", page + 1, page_count);
+                        let t = PrintableText {
+                            size: FONT_SIZE,
+                            pos: page_pos + Vector2::new(x, y),
+                            angle: Rad(0.0),
+                            align: TextAlign::Far,
+                            text,
+                        };
+                        text_helper.make_text(&t, &mut args.vertices_text);
+                    }
                 }
             }
         }

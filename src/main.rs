@@ -17,12 +17,13 @@ use easy_imgui_window::{
     },
     winit,
 };
+use egui::{AtomExt, Sense};
 use fxhash::FxHashMap;
 use image::{EncodableLayout, GenericImage, GenericImageView, Pixel};
 use std::{
     io::Read,
     path::{Path, PathBuf},
-    sync::{LazyLock, atomic::AtomicPtr},
+    sync::{Arc, LazyLock, atomic::AtomicPtr},
     time::{Duration, Instant},
 };
 use tr::tr;
@@ -118,30 +119,50 @@ fn main() {
 
     let cli = Cli::parse();
 
-    let event_loop = EventLoop::with_user_event().build().unwrap();
+    if false {
+        let event_loop = EventLoop::with_user_event().build().unwrap();
 
-    let data = AppData { cli, config };
-    let mut main = easy_imgui_window::AppHandler::<Box<GlobalContext>>::new(&event_loop, data);
-    let icon = winit::window::Icon::from_rgba(
-        LOGO_IMG.as_bytes().to_owned(),
-        LOGO_IMG.width(),
-        LOGO_IMG.height(),
-    )
-    .unwrap();
-    let attrs = main.attributes();
-    attrs.window_icon = Some(icon);
-    attrs.title = tr!("Papercraft");
+        let data = AppData { cli, config };
+        let mut main = easy_imgui_window::AppHandler::<Box<GlobalContext>>::new(&event_loop, data);
+        let icon = winit::window::Icon::from_rgba(
+            LOGO_IMG.as_bytes().to_owned(),
+            LOGO_IMG.width(),
+            LOGO_IMG.height(),
+        )
+        .unwrap();
+        let attrs = main.attributes();
+        attrs.window_icon = Some(icon);
+        attrs.title = tr!("Papercraft");
 
-    let maybe_fatal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        event_loop.run_app(&mut main).unwrap();
-    }));
-    // If it crashes try to save a backup
-    if let Err(e) = maybe_fatal {
-        CTX.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
-        if let Some(ctx) = &main.app() {
-            ctx.save_backup_on_panic();
+        let maybe_fatal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            event_loop.run_app(&mut main).unwrap();
+        }));
+        // If it crashes try to save a backup
+        if let Err(e) = maybe_fatal {
+            CTX.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+            if let Some(ctx) = &main.app() {
+                ctx.save_backup_on_panic();
+            }
+            std::panic::resume_unwind(e);
         }
-        std::panic::resume_unwind(e);
+    } else {
+        let native_options = eframe::NativeOptions::default();
+        let maybe_fatal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            eframe::run_native(
+                "Papercraft",
+                native_options,
+                Box::new(|cc| Ok(create_egui_app(cli, config, cc))),
+            )
+            .unwrap();
+        }));
+        // If it crashes try to save a backup
+        if let Err(e) = maybe_fatal {
+            CTX.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+            //if let Some(ctx) = &main.app() {
+            //    ctx.save_backup_on_panic();
+            //}
+            std::panic::resume_unwind(e);
+        }
     }
 }
 
@@ -157,6 +178,108 @@ struct AppData {
 
 static CTX: AtomicPtr<GlobalContext> = AtomicPtr::new(std::ptr::null_mut());
 
+fn create_egui_app(
+    cli: Cli,
+    config: config::Config,
+    cc: &eframe::CreationContext<'_>,
+) -> Box<GlobalContext> {
+    let gl = cc.gl.clone().unwrap();
+
+    // Initialize papercraft status
+    let mut data = PapercraftContext::new(Papercraft::empty());
+    let cmd_file_action = match cli {
+        Cli {
+            name: Some(name),
+            read_only: false,
+            ..
+        } => Some(FileOperation::new(FileAction::ImportModel, name.clone())),
+        Cli {
+            name: Some(name),
+            read_only: true,
+            ..
+        } => {
+            // This will be rewritten when/if the file is loaded, but setting it here avoids a UI flicker
+            data.ui.mode = MouseMode::ReadOnly;
+            Some(FileOperation::new(
+                FileAction::OpenCraftReadOnly,
+                name.clone(),
+            ))
+        }
+        _ => None,
+    };
+
+    let icons_img = load_image_from_memory_egui(include_bytes!("icons.png")).unwrap();
+    let icons_tex = cc
+        .egui_ctx
+        .load_texture("icons", icons_img, egui::TextureOptions::default());
+
+    let last_path = if let Some(file_op) = &cmd_file_action {
+        file_op
+            .file_name
+            .parent()
+            .map(|p| p.to_owned())
+            .unwrap_or_default()
+    } else {
+        PathBuf::new()
+    };
+
+    let gl_model = GlModel::new(data.papercraft(), &gl).unwrap();
+    let gl_view = GlView::new(data.papercraft(), &gl_model, &gl).unwrap();
+    let gl_fixs = Arc::new(build_gl_fixs(gl).unwrap());
+
+    let ctx = GlobalContext {
+        config: config.clone(),
+        gl_fixs,
+        gl_model,
+        gl_view,
+        font_glyph_inv_map: FxHashMap::default(),
+        font_default: imgui::FontId::default(),
+        font_default_size: 1.0,
+        font_big_size: 1.0,
+        font_small_size: 1.0,
+        font_render_size: 1.0,
+        icons_rect: [imgui::CustomRectIndex::default(); 3],
+        logo_rect: imgui::CustomRectIndex::default(),
+        icons_tex,
+        data,
+        file_name: None,
+        rebuild: RebuildFlags::all(),
+        splitter_pos: 1.0,
+        sz_full: vec2(2.0, 1.0),
+        sz_scene: vec2(1.0, 1.0),
+        sz_paper: vec2(1.0, 1.0),
+        scene_ui_status: Canvas3dStatus::default(),
+        paper_ui_status: Canvas3dStatus::default(),
+        config_opened: None,
+        // Apply the configuration as soon as possible
+        config_applied: Some(config.clone()),
+        options_opened: None,
+        options_applied: None,
+        about_visible: false,
+        current_version: Version::new(env!("CARGO_PKG_VERSION")),
+        check_version_status: CheckVersionStatus::Idle,
+        option_button_height: 0.0,
+        file_dialog: None,
+        filechooser_atlas: CustomAtlas::default(),
+        file_operation: None,
+        cmd_file_operation: cmd_file_action,
+        last_path,
+        last_export: PathBuf::new(),
+        last_export_filter: None,
+        error_message: None,
+        confirmable_action: None,
+        quit_requested: None,
+        title: String::new(),
+        textures_to_delete: Vec::new(),
+        proxy: None,
+    };
+    let mut ctx = Box::new(ctx);
+    //ctx.build_fonts(imgui.io_mut().font_atlas_mut());
+    let _ = ctx.open_craft(Path::new("examples/pikachu.craft"));
+    ctx
+}
+
+#[allow(unreachable_code, unused_variables)]
 impl easy_imgui_window::Application for Box<GlobalContext> {
     type UserEvent = MainLoopEvent;
     type Data = AppData;
@@ -213,7 +336,7 @@ impl easy_imgui_window::Application for Box<GlobalContext> {
 
         let gl_model = GlModel::new(data.papercraft(), &gl).unwrap();
         let gl_view = GlView::new(data.papercraft(), &gl_model, &gl).unwrap();
-        let gl_fixs = build_gl_fixs(gl).unwrap();
+        let gl_fixs = Arc::new(build_gl_fixs(gl).unwrap());
 
         let ctx = GlobalContext {
             config: config.clone(),
@@ -228,6 +351,7 @@ impl easy_imgui_window::Application for Box<GlobalContext> {
             font_render_size: 1.0,
             icons_rect: [imgui::CustomRectIndex::default(); 3],
             logo_rect: imgui::CustomRectIndex::default(),
+            icons_tex: todo!(),
             data,
             file_name: None,
             rebuild: RebuildFlags::all(),
@@ -258,7 +382,7 @@ impl easy_imgui_window::Application for Box<GlobalContext> {
             quit_requested: None,
             title: String::new(),
             textures_to_delete: Vec::new(),
-            proxy: local_proxy,
+            proxy: Some(local_proxy),
         };
         let mut ctx = Box::new(ctx);
         ctx.build_fonts(imgui.io_mut().font_atlas_mut());
@@ -559,7 +683,7 @@ impl FontGlyphInvMap {
 
 struct GlobalContext {
     config: config::Config,
-    gl_fixs: GlFixedObjects,
+    gl_fixs: Arc<GlFixedObjects>,
     gl_model: GlModel,
     gl_view: GlView,
     font_glyph_inv_map: FxHashMap<imgui::FontId, FontGlyphInvMap>,
@@ -570,6 +694,7 @@ struct GlobalContext {
     font_render_size: f32,
     icons_rect: [imgui::CustomRectIndex; 3],
     logo_rect: imgui::CustomRectIndex,
+    icons_tex: egui::TextureHandle,
     data: PapercraftContext,
     file_name: Option<PathBuf>,
     rebuild: RebuildFlags,
@@ -604,7 +729,7 @@ struct GlobalContext {
     title: String,
     // If a texture is added to a window-list, but then deleted, it should be kept alive until after the render.
     textures_to_delete: Vec<glr::Texture>,
-    proxy: LocalProxy<Box<GlobalContext>>,
+    proxy: Option<LocalProxy<Box<GlobalContext>>>,
 }
 
 struct FileDialog {
@@ -867,7 +992,7 @@ impl GlobalContext {
                         ) {
                             self.check_version_status = CheckVersionStatus::Checking;
                             std::thread::spawn({
-                                let proxy = self.proxy.event_proxy().clone();
+                                let proxy = self.proxy.as_ref().unwrap().event_proxy().clone();
                                 move || {
                                     let version = check_version();
                                     let _ = proxy.run_idle(|this, args| {
@@ -2842,7 +2967,7 @@ impl GlobalContext {
                             fd.thumbnail_cancellation_guard = Some(CancellationGuard(ct.clone()));
                             std::thread::spawn({
                                 let preview_file = preview_file.clone();
-                                let proxy = self.proxy.event_proxy().clone();
+                                let proxy = self.proxy.as_ref().unwrap().event_proxy().clone();
                                 move || {
                                     let image = load_thumbnail(&preview_file, &ct).ok();
                                     let _ = proxy.run_idle(move |this, args| {
@@ -3389,7 +3514,7 @@ impl GlobalContext {
     }
 
     /// Prepares the document and rebuilds the GL objects for a render.
-    fn prepare_render(&mut self, ui: &Ui, rebuild: RebuildFlags) {
+    fn prepare_render(&mut self, ui: Option<&Ui>, rebuild: RebuildFlags) {
         self.data.prepare_render(rebuild);
 
         let inputs = self.data.render_inputs();
@@ -3397,7 +3522,7 @@ impl GlobalContext {
             self.gl_view.pages_rebuild(&inputs);
         }
         if rebuild.contains(RebuildFlags::PAPER) {
-            let text_helper = TextHelper {
+            let text_helper = ui.map(|ui| TextHelper {
                 ui,
                 font_id: self.font_default,
                 font_render_size: self.font_render_size,
@@ -3405,7 +3530,7 @@ impl GlobalContext {
                     .font_glyph_inv_map
                     .entry(self.font_default)
                     .or_default(),
-            };
+            });
             self.gl_view.paper_rebuild(
                 &inputs,
                 text_helper,
@@ -3483,7 +3608,7 @@ fn render_scene(
 
 fn render_paper(
     gl_fixs: &GlFixedObjects,
-    imgui: &imgui::RawContext,
+    imgui: Option<&imgui::RawContext>,
     ui: &UiSettings,
     options: &PaperOptions,
     gl_model: &GlModel,
@@ -3655,20 +3780,22 @@ fn render_paper(
         gl.disable(glow::STENCIL_TEST);
 
         // Draw the texts
-        if ui.show_texts {
-            gl.active_texture(glow::TEXTURE0);
-            for (ut, pt) in &gl_view.paper_text {
-                gl.bind_texture(
-                    glow::TEXTURE_2D,
-                    Renderer::unmap_tex(
-                        imgui
-                            .io()
-                            .font_atlas()
-                            .get_texture_by_unique_id(*ut)
-                            .unwrap(),
-                    ),
-                );
-                gl_fixs.prg_text.draw(&u, pt, glow::TRIANGLES);
+        if let Some(imgui) = imgui {
+            if ui.show_texts {
+                gl.active_texture(glow::TEXTURE0);
+                for (ut, pt) in &gl_view.paper_text {
+                    gl.bind_texture(
+                        glow::TEXTURE_2D,
+                        Renderer::unmap_tex(
+                            imgui
+                                .io()
+                                .font_atlas()
+                                .get_texture_by_unique_id(*ut)
+                                .unwrap(),
+                        ),
+                    );
+                    gl_fixs.prg_text.draw(&u, pt, glow::TRIANGLES);
+                }
             }
         }
     }
@@ -3680,6 +3807,7 @@ struct Canvas3dStatus {
     // When a dragging action, the position of the first click
     mouse_pos_on_drag: Vector2,
     action: Canvas3dAction,
+    last_click: Instant,
 }
 
 impl Default for Canvas3dStatus {
@@ -3688,11 +3816,12 @@ impl Default for Canvas3dStatus {
             mouse_pos: Vector2::zero(),
             mouse_pos_on_drag: Vector2::zero(),
             action: Canvas3dAction::None,
+            last_click: Instant::now(),
         }
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Canvas3dAction {
     // The mouse is nowhere to be seen.
     None,
@@ -3781,6 +3910,7 @@ fn canvas3d(ui: &Ui, st: &mut Canvas3dStatus) {
         mouse_pos,
         mouse_pos_on_drag,
         action,
+        last_click: Instant::now(),
     };
 }
 
@@ -4121,8 +4251,9 @@ impl imgui::UiBuilder for Box<GlobalContext> {
             }
         }
 
-        self.prepare_render(ui, self.rebuild);
+        self.prepare_render(Some(ui), self.rebuild);
     }
+
     fn pre_render(&mut self, imgui: &mut imgui::CurrentContext<'_>) {
         if self.rebuild.intersects(RebuildFlags::ANY_REDRAW_SCENE) {
             if self.rebuild.contains(RebuildFlags::SCENE_FBO) {
@@ -4179,7 +4310,7 @@ impl imgui::UiBuilder for Box<GlobalContext> {
             vp.viewport(0, 0, self.sz_paper.x as i32, self.sz_paper.y as i32);
             render_paper(
                 &self.gl_fixs,
-                imgui,
+                Some(imgui),
                 &self.data.ui,
                 self.data.papercraft().options(),
                 &self.gl_model,
@@ -4568,4 +4699,550 @@ fn check_version() -> Result<(Version, String)> {
     let version = &location[slash + 1..];
     let version = version.strip_prefix("v").unwrap_or(version);
     Ok((Version::new(version), String::from(location)))
+}
+
+impl eframe::App for GlobalContext {
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {}
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::top("menu").show(ui, |ui| {
+            self.build_menu_and_shortcuts_egui(ui);
+        });
+
+        use egui::{AtomExt, Widget};
+
+        // Each image is 48x48
+        const W: f32 = 48.0 / 128.0;
+        const H: f32 = 48.0 / 128.0;
+        let size = egui::Vec2::new(48.0, 48.0);
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            let image_0 = egui::Image::new(&self.icons_tex)
+                .uv(egui::Rect {
+                    min: egui::Pos2::new(0.0, 0.0),
+                    max: egui::Pos2::new(W, H),
+                })
+                .atom_size(size);
+            let image_1 = egui::Image::new(&self.icons_tex)
+                .uv(egui::Rect {
+                    min: egui::Pos2::new(W, 0.0),
+                    max: egui::Pos2::new(2.0 * W, H),
+                })
+                .atom_size(size);
+            let image_2 = egui::Image::new(&self.icons_tex)
+                .uv(egui::Rect {
+                    min: egui::Pos2::new(0.0, H),
+                    max: egui::Pos2::new(W, 2.0 * H),
+                })
+                .atom_size(size);
+            ui.horizontal(|ui| {
+                if egui::Button::new(image_0)
+                    .selected(self.data.ui.mode == MouseMode::Face)
+                    .ui(ui)
+                    .clicked()
+                {
+                    self.set_mouse_mode(MouseMode::Face);
+                }
+                if egui::Button::new(image_1)
+                    .selected(self.data.ui.mode == MouseMode::Edge)
+                    .ui(ui)
+                    .clicked()
+                {
+                    self.set_mouse_mode(MouseMode::Edge);
+                }
+                if egui::Button::new(image_2)
+                    .selected(self.data.ui.mode == MouseMode::Flap)
+                    .ui(ui)
+                    .clicked()
+                {
+                    self.set_mouse_mode(MouseMode::Flap);
+                }
+            });
+            ui.take_available_height();
+        });
+
+        let status_text = match self.data.ui.mode {
+            MouseMode::Face => tr!(
+                "Face mode. Click to select a piece. Drag on paper to move it. Shift-drag on paper to rotate it."
+            ),
+            MouseMode::Edge => tr!(
+                "Edge mode. Click on an edge to split/join pieces. Shift-click to join a full strip of quads. Alt-click to auto-join pieces."
+            ),
+            MouseMode::Flap => tr!(
+                "Flap mode. Click on an edge to swap the side of a flap. Shift-click to hide a flap."
+            ),
+            MouseMode::ReadOnly => tr!(
+                "View mode. Click to highlight a piece. Move the mouse over an edge to highlight the matching pair."
+            ),
+        };
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.label(status_text);
+        });
+
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            let width = ui.available_width();
+
+            egui::Panel::left("scene")
+                .resizable(true)
+                .default_size(width / 2.0)
+                .size_range(80.0..=width - 80.0)
+                .frame(egui::Frame::canvas(ui.style()))
+                .show(ui, |ui| {
+                    ui.take_available_space();
+                    self.build_scene_egui(ui);
+                });
+
+            egui::CentralPanel::no_frame()
+                .frame(egui::Frame::canvas(ui.style()))
+                .show(ui, |ui| {
+                    ui.take_available_space();
+                    self.build_paper_egui(ui);
+                });
+        });
+
+        // We now know the canvases sizes
+        self.pre_render_egui();
+    }
+}
+
+impl GlobalContext {
+    fn build_menu_and_shortcuts_egui(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui
+                    .button((
+                        "Quit",
+                        "\t",
+                        egui::RichText::new(ui.format_shortcut(&egui::KeyboardShortcut::new(
+                            egui::Modifiers::COMMAND,
+                            egui::Key::Q,
+                        )))
+                        .color(egui::Color32::GRAY),
+                    ))
+                    .clicked()
+                {
+                    ui.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        });
+
+        if self.modifiable() {
+            ui.input_mut(|i| {
+                // face mode
+                if i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::NONE,
+                    egui::Key::F5,
+                )) || i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::NONE,
+                    egui::Key::Num1,
+                )) {
+                    self.set_mouse_mode(MouseMode::Face);
+                }
+                // edge mode
+                if i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::NONE,
+                    egui::Key::F6,
+                )) || i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::NONE,
+                    egui::Key::Num2,
+                )) {
+                    self.set_mouse_mode(MouseMode::Edge);
+                }
+                // flap mode
+                if i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::NONE,
+                    egui::Key::F7,
+                )) || i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::NONE,
+                    egui::Key::Num3,
+                )) {
+                    self.set_mouse_mode(MouseMode::Flap);
+                }
+            });
+        }
+    }
+
+    fn pre_render_egui(&mut self) {
+        self.prepare_render(None, self.rebuild);
+
+        if self.rebuild.intersects(RebuildFlags::ANY_REDRAW_SCENE) {
+            if self.rebuild.contains(RebuildFlags::SCENE_FBO) {
+                let fbo = BinderFramebuffer::bind(&self.gl_fixs.fbo_scene);
+                renderbuffer_storage_antialias(
+                    &self.gl_fixs.gl,
+                    self.sz_scene.x as i32,
+                    self.sz_scene.y as i32,
+                    &fbo,
+                    &[
+                        (&self.gl_fixs.rbo_scene_color, glow::RGBA8),
+                        (&self.gl_fixs.rbo_scene_depth, glow::DEPTH_COMPONENT),
+                    ],
+                );
+            }
+            let vp = glr::PushViewport::new(&self.gl_fixs.gl);
+            let _fb_binder = BinderFramebuffer::bind(&self.gl_fixs.fbo_scene);
+            vp.viewport(0, 0, self.sz_scene.x as i32, self.sz_scene.y as i32);
+            unsafe {
+                let bg = self.data.papercraft().options().scene_bg_color.0;
+                self.gl_fixs.gl.clear_color(bg.r, bg.g, bg.b, bg.a);
+                self.gl_fixs.gl.clear_depth_f32(1.0);
+                self.gl_fixs
+                    .gl
+                    .clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+            }
+            let scale = 1.0; //imgui.io().display_scale();
+            render_scene(
+                &self.gl_fixs,
+                &self.data.ui.trans_scene,
+                Some(self.sz_scene / (2.0 * scale)),
+                self.data.ui.show_textures,
+                &self.gl_model,
+                &self.gl_view,
+            );
+        }
+
+        if self.rebuild.intersects(RebuildFlags::ANY_REDRAW_PAPER) {
+            if self.rebuild.contains(RebuildFlags::PAPER_FBO) {
+                let fbo = BinderFramebuffer::bind(&self.gl_fixs.fbo_paper);
+                renderbuffer_storage_antialias(
+                    &self.gl_fixs.gl,
+                    self.sz_paper.x as i32,
+                    self.sz_paper.y as i32,
+                    &fbo,
+                    &[
+                        (&self.gl_fixs.rbo_paper_color, glow::RGBA8),
+                        (&self.gl_fixs.rbo_paper_stencil, glow::STENCIL_INDEX),
+                    ],
+                );
+            }
+            let vp = glr::PushViewport::new(&self.gl_fixs.gl);
+            let _fb_binder = BinderFramebuffer::bind(&self.gl_fixs.fbo_paper);
+            vp.viewport(0, 0, self.sz_paper.x as i32, self.sz_paper.y as i32);
+            render_paper(
+                &self.gl_fixs,
+                None,
+                &self.data.ui,
+                self.data.papercraft().options(),
+                &self.gl_model,
+                &self.gl_view,
+            );
+        }
+
+        self.rebuild = RebuildFlags::empty();
+    }
+
+    fn build_scene_egui(&mut self, ui: &mut egui::Ui) {
+        canvas3d_egui(ui, &mut self.scene_ui_status);
+
+        let mouse_pos = self.scene_ui_status.mouse_pos;
+        let (mods, zoom) = ui.input(|i| {
+            let mut zoom = i.smooth_scroll_delta().y;
+            if zoom == 0.0 {
+                if i.key_pressed(egui::Key::Minus) {
+                    zoom = -10.0;
+                } else if i.key_pressed(egui::Key::Plus) {
+                    zoom = 10.0;
+                }
+            }
+            (modifiers_egui(i), zoom)
+        });
+        if self.scene_ui_status.action != Canvas3dAction::None {
+            'zoom: {
+                let dz = match zoom {
+                    x if x < 0.0 => 1.0 / (1.0 - zoom / 100.0),
+                    x if x > 0.0 => 1.0 + zoom / 100.0,
+                    _ => break 'zoom,
+                };
+                let flags = self.data.scene_zoom(self.sz_scene, mouse_pos, dz);
+                self.add_rebuild(flags);
+            }
+        }
+
+        let flags = match &self.scene_ui_status.action {
+            Canvas3dAction::Hovering => self.data.scene_hover_event(self.sz_scene, mouse_pos, mods),
+            Canvas3dAction::Pressed(MouseButton::Left)
+            | Canvas3dAction::Dragging(MouseButton::Left) => self
+                .data
+                .scene_button1_click_event(self.sz_scene, mouse_pos),
+            Canvas3dAction::Pressed(MouseButton::Right)
+            | Canvas3dAction::Dragging(MouseButton::Right) => self
+                .data
+                .scene_button2_click_event(self.sz_scene, mouse_pos),
+            Canvas3dAction::DoubleClicked(MouseButton::Left) => {
+                self.data.scene_button1_dblclick_event(
+                    self.sz_scene,
+                    mouse_pos,
+                    mods,
+                    self.gl_view.paper_vertices.data(),
+                )
+            }
+            Canvas3dAction::Released(MouseButton::Left) => {
+                self.data
+                    .scene_button1_release_event(self.sz_scene, mouse_pos, mods)
+            }
+            _ => RebuildFlags::empty(),
+        };
+        self.add_rebuild(flags);
+
+        let rect = ui.max_rect();
+
+        let scale = ui.pixels_per_point();
+        let sz_scene = scale * vec2(rect.width(), rect.height());
+
+        // Resize FBOs
+        if sz_scene != self.sz_scene && sz_scene.x > 1.0 && sz_scene.y > 1.0 {
+            self.add_rebuild(RebuildFlags::SCENE_FBO);
+            self.sz_scene = sz_scene;
+
+            self.data.ui.trans_scene.persp =
+                cgmath::perspective(Deg(60.0), sz_scene.x / sz_scene.y, 1.0, 100.0);
+            self.data.ui.trans_scene.persp_inv = self.data.ui.trans_scene.persp.invert().unwrap();
+        }
+
+        let cb = egui::PaintCallback {
+            rect,
+            callback: {
+                let gl_fixs = self.gl_fixs.clone();
+                Arc::new(egui_glow::CallbackFn::new(move |info, _painter| {
+                    unsafe {
+                        let vp = info.viewport_in_pixels();
+                        // blit the FBO to the real FB
+                        let _read_fb_binder = BinderReadFramebuffer::bind(&gl_fixs.fbo_scene);
+                        //dbg!((sz_scene, vp.width_px, vp.height_px));
+                        gl_fixs.gl.blit_framebuffer(
+                            0,
+                            0,
+                            vp.width_px,
+                            vp.height_px,
+                            vp.left_px,
+                            vp.from_bottom_px,
+                            vp.left_px + vp.width_px,
+                            vp.from_bottom_px + vp.height_px,
+                            glow::COLOR_BUFFER_BIT,
+                            glow::NEAREST,
+                        );
+                    }
+                }))
+            },
+        };
+        ui.painter().add(cb);
+    }
+
+    fn build_paper_egui(&mut self, ui: &mut egui::Ui) {
+        canvas3d_egui(ui, &mut self.paper_ui_status);
+
+        let mouse_pos = self.paper_ui_status.mouse_pos;
+        let (mods, zoom) = ui.input(|i| {
+            let mut zoom = i.smooth_scroll_delta().y;
+            if zoom == 0.0 {
+                if i.key_pressed(egui::Key::Minus) {
+                    zoom = -10.0;
+                } else if i.key_pressed(egui::Key::Plus) {
+                    zoom = 10.0;
+                }
+            }
+            (modifiers_egui(i), zoom)
+        });
+        if self.paper_ui_status.action != Canvas3dAction::None {
+            'zoom: {
+                let dz = match zoom {
+                    x if x < 0.0 => 1.0 / (1.0 - zoom / 100.0),
+                    x if x > 0.0 => 1.0 + zoom / 100.0,
+                    _ => break 'zoom,
+                };
+                let flags = self.data.paper_zoom(self.sz_paper, mouse_pos, dz);
+                self.add_rebuild(flags);
+            }
+        }
+
+        let flags = match &self.paper_ui_status.action {
+            Canvas3dAction::Hovering => self.data.paper_hover_event(self.sz_paper, mouse_pos, mods),
+            Canvas3dAction::Clicked(MouseButton::Left)
+            | Canvas3dAction::DoubleClicked(MouseButton::Left) => self
+                .data
+                .paper_button1_click_event(self.sz_paper, mouse_pos, mods, self.modifiable()),
+            Canvas3dAction::Released(MouseButton::Left) => {
+                self.data
+                    .paper_button1_release_event(self.sz_paper, mouse_pos, mods)
+            }
+            Canvas3dAction::Pressed(MouseButton::Right)
+            | Canvas3dAction::Dragging(MouseButton::Right) => {
+                self.data.paper_button2_event(self.sz_paper, mouse_pos)
+            }
+            Canvas3dAction::Pressed(MouseButton::Left) => {
+                self.data.paper_button1_grab_event(
+                    self.sz_paper,
+                    mouse_pos,
+                    None,
+                    mods,
+                    /*dragging*/ false,
+                    self.gl_view.paper_vertices.data(),
+                )
+            }
+            Canvas3dAction::Dragging(MouseButton::Left) => {
+                self.data.paper_button1_grab_event(
+                    self.sz_paper,
+                    mouse_pos,
+                    Some(self.paper_ui_status.mouse_pos_on_drag),
+                    mods,
+                    /*dragging*/ true,
+                    self.gl_view.paper_vertices.data(),
+                )
+            }
+            Canvas3dAction::DragEnd(MouseButton::Left) => {
+                self.data.paper_button1_drag_complete_event()
+            }
+            _ => RebuildFlags::empty(),
+        };
+        self.add_rebuild(flags);
+
+        let rect = ui.max_rect();
+        let scale = ui.pixels_per_point();
+        let sz_paper = scale * vec2(rect.width(), rect.height());
+
+        // Resize FBOs
+        if sz_paper != self.sz_paper && sz_paper.x > 1.0 && sz_paper.y > 1.0 {
+            self.add_rebuild(RebuildFlags::PAPER_FBO);
+            self.sz_paper = sz_paper;
+
+            self.data.ui.trans_paper.ortho = util_3d::ortho2d(sz_paper.x, sz_paper.y);
+        }
+
+        let cb = egui::PaintCallback {
+            rect: ui.max_rect(),
+            callback: {
+                let gl_fixs = self.gl_fixs.clone();
+                Arc::new(egui_glow::CallbackFn::new(move |info, _painter| {
+                    unsafe {
+                        let vp = info.viewport_in_pixels();
+                        // blit the FBO to the real FB
+                        let _read_fb_binder = BinderReadFramebuffer::bind(&gl_fixs.fbo_paper);
+                        //dbg!((sz_paper, vp.width_px, vp.height_px));
+                        gl_fixs.gl.blit_framebuffer(
+                            0,
+                            0,
+                            vp.width_px,
+                            vp.height_px,
+                            vp.left_px,
+                            vp.from_bottom_px,
+                            vp.left_px + vp.width_px,
+                            vp.from_bottom_px + vp.height_px,
+                            glow::COLOR_BUFFER_BIT,
+                            glow::NEAREST,
+                        );
+                    }
+                }))
+            },
+        };
+        ui.painter().add(cb);
+    }
+}
+
+fn modifiers_egui(m: &egui::InputState) -> imgui::KeyMod {
+    let mut r = imgui::KeyMod::empty();
+    if m.modifiers.matches_any(egui::Modifiers::ALT) {
+        r |= imgui::KeyMod::Alt;
+    }
+    if m.modifiers.matches_any(egui::Modifiers::COMMAND) {
+        r |= imgui::KeyMod::Ctrl;
+    }
+    if m.modifiers.matches_any(egui::Modifiers::SHIFT) {
+        r |= imgui::KeyMod::Shift;
+    }
+    if m.keys_down.contains(&egui::Key::SuperLeft) | m.keys_down.contains(&egui::Key::SuperRight) {
+        r |= imgui::KeyMod::Super;
+    }
+    r
+}
+
+fn canvas3d_egui(ui: &mut egui::Ui, st: &mut Canvas3dStatus) {
+    let scale = ui.pixels_per_point();
+    let rect = ui.max_rect();
+    let sense = ui.allocate_rect(rect, Sense::CLICK | Sense::HOVER | Sense::DRAG);
+    let Some(mouse_pos) = ui.pointer_interact_pos() else {
+        return;
+    };
+    let mouse_pos = scale * (mouse_pos - rect.min);
+    let mut mouse_pos_on_drag = mouse_pos;
+
+    let action = if sense.drag_started_by(egui::PointerButton::Primary) {
+        Canvas3dAction::Dragging(MouseButton::Left)
+    } else if sense.drag_started_by(egui::PointerButton::Secondary) {
+        Canvas3dAction::Dragging(MouseButton::Right)
+    } else if sense.drag_started_by(egui::PointerButton::Middle) {
+        Canvas3dAction::Dragging(MouseButton::Middle)
+    } else if sense.dragged() {
+        // action as is
+        st.action
+    } else if sense.drag_stopped_by(egui::PointerButton::Primary) {
+        Canvas3dAction::DragEnd(MouseButton::Left)
+    } else if sense.drag_stopped_by(egui::PointerButton::Secondary) {
+        Canvas3dAction::DragEnd(MouseButton::Right)
+    } else if sense.drag_stopped_by(egui::PointerButton::Middle) {
+        Canvas3dAction::DragEnd(MouseButton::Middle)
+    } else if sense.is_pointer_button_down_on() {
+        // We need the click action on button press, not on button release.
+        // DearImGui used to do that, but egui does the other way around.
+        // TODO: rewrite the logic to normalize that.
+        let b = ui.input(|i| {
+            if i.pointer.primary_down() {
+                MouseButton::Left
+            } else if i.pointer.secondary_down() {
+                MouseButton::Right
+            } else if i.pointer.middle_down() {
+                MouseButton::Middle
+            } else {
+                MouseButton::Other(0)
+            }
+        });
+        match st.action {
+            Canvas3dAction::None | Canvas3dAction::Hovering => {
+                let dbl_delay = ui.options(|o| o.input_options.max_double_click_delay);
+                let elapsed = st.last_click.elapsed();
+                st.last_click = Instant::now();
+                if elapsed.as_secs_f64() < dbl_delay {
+                    Canvas3dAction::DoubleClicked(b)
+                } else {
+                    Canvas3dAction::Clicked(b)
+                }
+            }
+            _ => Canvas3dAction::Pressed(b),
+        }
+    } else {
+        // no click, no press, no drag...
+        // Only releases and hovers remain
+        match st.action {
+            Canvas3dAction::Pressed(b)
+            | Canvas3dAction::Clicked(b)
+            | Canvas3dAction::DoubleClicked(b) => Canvas3dAction::Released(b),
+            _ => {
+                if sense.hovered() {
+                    Canvas3dAction::Hovering
+                } else {
+                    Canvas3dAction::None
+                }
+            }
+        }
+    };
+
+    if let Canvas3dAction::Dragging(_) | Canvas3dAction::DragEnd(_) = action {
+        if let Some(delta) = sense.total_drag_delta() {
+            mouse_pos_on_drag -= scale * delta;
+        }
+    }
+
+    *st = Canvas3dStatus {
+        mouse_pos: vec2(mouse_pos.x, mouse_pos.y),
+        mouse_pos_on_drag: vec2(mouse_pos_on_drag.x, mouse_pos_on_drag.y),
+        action,
+        last_click: st.last_click,
+    };
+}
+
+fn load_image_from_memory_egui(data: &[u8]) -> Result<egui::ImageData> {
+    let image = load_image_from_memory(data, false)?;
+    let size = [image.width() as _, image.height() as _];
+    //let image_buffer = image.to_rgba8();
+    let pixels = image.as_flat_samples();
+    let cimg = egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_slice());
+
+    Ok(cimg.into())
 }

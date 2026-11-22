@@ -76,3 +76,8 @@ cancel-rw = "0.1"
 num_cpus = "1.17.0"
 
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "default-tls"] }
+
+eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "default_fonts", "links", "system_fonts", "wayland", "glow", "x11"] }
+egui = "0.37.0"
+egui_glow = "0.37.0"
+#egui_extras = { version = "0.37.0", features = ["image"] }

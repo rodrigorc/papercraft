@@ -57,7 +57,6 @@ env_logger = "0.11"
 flate2 = "1"
 fxhash = "0.2"
 signal-hook = "0.4"
-opener = { version = "0.9.0", default-features = false }
 maybe-owned = { version = "0.3", features = ["serde"] }
 tr = { version = "0.1.10", default-features = false }
 
@@ -78,6 +77,6 @@ num_cpus = "1.17.0"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "default-tls"] }
 
 eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "default_fonts", "links", "system_fonts", "wayland", "glow", "x11"] }
-egui = "0.37.0"
+egui = { version = "0.37.0", features = ["mint"] }
 egui_glow = "0.37.0"
 #egui_extras = { version = "0.37.0", features = ["image"] }

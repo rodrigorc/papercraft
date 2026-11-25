@@ -418,3 +418,13 @@ pub fn ortho2d_zero(width: f32, height: f32) -> Matrix3 {
         1.0,
     )
 }
+
+pub fn _to_evec2(v: impl Into<cgmath::mint::Vector2<f32>>) -> egui::Vec2 {
+    let v = v.into();
+    egui::Vec2::new(v.x, v.y)
+}
+
+pub fn to_epos2(v: impl Into<cgmath::mint::Vector2<f32>>) -> egui::Pos2 {
+    let v = v.into();
+    egui::Pos2::new(v.x, v.y)
+}

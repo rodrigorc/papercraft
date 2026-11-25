@@ -4,8 +4,8 @@ use cgmath::{Deg, Rad, Vector3, prelude::*};
 use easy_imgui_window::{
     EventLoopExt, LocalProxy,
     easy_imgui::{
-        self as imgui, Color, ColorEditFlags, DrawFlags, FontAndSize, MouseButton, TextureRef,
-        TextureUniqueId, Vector2, id, lbl, lbl_id, vec2,
+        self as imgui, Color, ColorEditFlags, MouseButton, TextureRef, TextureUniqueId, Vector2,
+        id, lbl, lbl_id, vec2,
     },
     easy_imgui_renderer::{
         Renderer,
@@ -17,7 +17,7 @@ use easy_imgui_window::{
     },
     winit,
 };
-use egui::{AtomExt, Sense};
+use egui::{AtomExt, Sense, Widget, epaint};
 use fxhash::FxHashMap;
 use image::{EncodableLayout, GenericImage, GenericImageView, Pixel};
 use std::{
@@ -71,7 +71,7 @@ use clap::Parser;
 
 use crate::{
     paper::{LineConfig, MoveInOrderDirection},
-    util_3d::TotalF32,
+    util_3d::{TotalF32, to_epos2},
 };
 
 #[derive(Parser, Debug)]
@@ -183,6 +183,31 @@ fn create_egui_app(
     config: config::Config,
     cc: &eframe::CreationContext<'_>,
 ) -> Box<GlobalContext> {
+    let mut fonts = egui::FontDefinitions::default();
+    let mplus = String::from("M+1");
+    fonts.font_data.insert(
+        mplus.clone(),
+        Arc::new(egui::FontData::from_static(MPLUS_TTF)),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, mplus);
+    cc.egui_ctx.set_fonts(fonts);
+    cc.egui_ctx.global_style_mut(|st| {
+        st.text_styles.get_mut(&egui::TextStyle::Body).unwrap().size = 14.0;
+        st.text_styles
+            .get_mut(&egui::TextStyle::Button)
+            .unwrap()
+            .size = 14.0;
+        st.text_styles
+            .get_mut(&egui::TextStyle::Heading)
+            .unwrap()
+            .size = 16.0;
+        st.interaction.selectable_labels = false;
+    });
+
     let gl = cc.gl.clone().unwrap();
 
     // Initialize papercraft status
@@ -212,6 +237,11 @@ fn create_egui_app(
     let icons_tex = cc
         .egui_ctx
         .load_texture("icons", icons_img, egui::TextureOptions::default());
+    let logo_img = load_image_from_memory_egui(include_bytes!("papercraft.png")).unwrap();
+    let logo_tex = cc
+        .egui_ctx
+        .load_texture("logo", logo_img, egui::TextureOptions::default());
+    let (idle_tx, idle_rx) = std::sync::mpsc::channel();
 
     let last_path = if let Some(file_op) = &cmd_file_action {
         file_op
@@ -241,11 +271,12 @@ fn create_egui_app(
         icons_rect: [imgui::CustomRectIndex::default(); 3],
         logo_rect: imgui::CustomRectIndex::default(),
         icons_tex,
+        logo_tex,
+        idle_rx,
+        idle_tx,
         data,
         file_name: None,
         rebuild: RebuildFlags::all(),
-        splitter_pos: 1.0,
-        sz_full: vec2(2.0, 1.0),
         sz_scene: vec2(1.0, 1.0),
         sz_paper: vec2(1.0, 1.0),
         scene_ui_status: Canvas3dStatus::default(),
@@ -352,11 +383,12 @@ impl easy_imgui_window::Application for Box<GlobalContext> {
             icons_rect: [imgui::CustomRectIndex::default(); 3],
             logo_rect: imgui::CustomRectIndex::default(),
             icons_tex: todo!(),
+            logo_tex: todo!(),
+            idle_rx: todo!(),
+            idle_tx: todo!(),
             data,
             file_name: None,
             rebuild: RebuildFlags::all(),
-            splitter_pos: 1.0,
-            sz_full: vec2(2.0, 1.0),
             sz_scene: vec2(1.0, 1.0),
             sz_paper: vec2(1.0, 1.0),
             scene_ui_status: Canvas3dStatus::default(),
@@ -695,11 +727,12 @@ struct GlobalContext {
     icons_rect: [imgui::CustomRectIndex; 3],
     logo_rect: imgui::CustomRectIndex,
     icons_tex: egui::TextureHandle,
+    logo_tex: egui::TextureHandle,
+    idle_tx: std::sync::mpsc::Sender<Box<dyn FnOnce(&mut GlobalContext) + Send>>,
+    idle_rx: std::sync::mpsc::Receiver<Box<dyn FnOnce(&mut GlobalContext) + Send>>,
     data: PapercraftContext,
     file_name: Option<PathBuf>,
     rebuild: RebuildFlags,
-    splitter_pos: f32,
-    sz_full: Vector2,
     sz_scene: Vector2,
     sz_paper: Vector2,
     scene_ui_status: Canvas3dStatus,
@@ -949,114 +982,6 @@ impl GlobalContext {
         }
     }
 
-    fn build_about(&mut self, ui: &Ui) {
-        if !self.about_visible {
-            return;
-        }
-        ui.window_config(lbl_id(tr!("About..."), "about"))
-            .open(&mut self.about_visible)
-            .flags(imgui::WindowFlags::NoResize | imgui::WindowFlags::AlwaysAutoResize)
-            .with(|| {
-                let sz_full = ui.get_content_region_avail();
-                let f = ui.get_font_size();
-                let logo_height = f * 8.0;
-                let logo_rect = ui.get_custom_rect(self.logo_rect).unwrap().rect;
-                let logo_scale = logo_height / logo_rect.h as f32;
-                let logo_width = logo_rect.w as f32 * logo_scale;
-                advance_cursor_pixels(ui, (sz_full.x - logo_width) / 2.0, 0.0);
-                ui.image_with_custom_rect_config(self.logo_rect, logo_scale)
-                    .build();
-                ui.with_push(FontAndSize(self.font_default, self.font_big_size), || {
-                    center_text(ui, &tr!("Papercraft"), sz_full.x);
-                });
-
-                advance_cursor(ui, 0.0, 1.0);
-
-                // This shouldn't be needed, maybe a bug in tr!?
-                let v = &self.current_version;
-                center_text(ui, &tr!("Version {}", v), sz_full.x);
-
-                // Version check
-                match &self.check_version_status {
-                    CheckVersionStatus::Checking => {
-                        ui.with_disabled(true, || {
-                            center_button(ui, tr!("Checking..."), "check_version", sz_full.x);
-                        });
-                    }
-                    _ => {
-                        if center_button(
-                            ui,
-                            tr!("Check for new version"),
-                            "check_version",
-                            sz_full.x,
-                        ) {
-                            self.check_version_status = CheckVersionStatus::Checking;
-                            std::thread::spawn({
-                                let proxy = self.proxy.as_ref().unwrap().event_proxy().clone();
-                                move || {
-                                    let version = check_version();
-                                    let _ = proxy.run_idle(|this, args| {
-                                        this.new_version_result(version);
-                                        args.window.ping_user_input();
-                                    });
-                                }
-                            });
-                        }
-                    }
-                }
-                match &self.check_version_status {
-                    CheckVersionStatus::Error(err) => {
-                        ui.with_push((imgui::ColorId::Text, imgui::Color::RED), || {
-                            ui.text_wrapped(err);
-                        });
-                    }
-                    CheckVersionStatus::Current => {
-                        ui.with_push((imgui::ColorId::Text, imgui::Color::GREEN), || {
-                            center_text(ui, &tr!("Already using latest version"), sz_full.x);
-                        });
-                    }
-                    CheckVersionStatus::Newer(version, url) => {
-                        center_url(
-                            ui,
-                            &tr!("New version {} available!", version),
-                            "new_version_link",
-                            Some(url),
-                            sz_full.x,
-                        );
-                    }
-                    _ => {
-                        advance_cursor(ui, 0.0, 1.0);
-                    }
-                }
-
-                center_text(
-                    ui,
-                    &tr!("Papercraft is a tool to unwrap 3D models"),
-                    sz_full.x,
-                );
-                advance_cursor(ui, 0.0, 0.5);
-                center_url(ui, env!("CARGO_PKG_REPOSITORY"), "url", None, sz_full.x);
-                advance_cursor(ui, 0.0, 0.5);
-                // Keep the legal text untranslated
-                ui.with_push(FontAndSize(self.font_default, self.font_small_size), || {
-                    center_text(ui, "© Copyright 2024 - Rodrigo Rivas Costa", sz_full.x);
-                    center_text(
-                        ui,
-                        "This program comes with absolutely no warranty.",
-                        sz_full.x,
-                    );
-                    center_url(
-                        ui,
-                        "See the GNU General Public License, version 3 or later for details.",
-                        "gpl3",
-                        Some("https://www.gnu.org/licenses/gpl-3.0.html"),
-                        sz_full.x,
-                    );
-                });
-                //TODO: list third party SW
-            });
-    }
-
     fn new_version_result(&mut self, version: Result<(Version, String)>) {
         self.check_version_status = match version {
             Ok((ver, url)) => {
@@ -1108,186 +1033,16 @@ impl GlobalContext {
 
     fn build_ui(&mut self, ui: &Ui) -> Option<MenuAction> {
         let mut menu_action = self.build_menu_and_shortcuts(ui);
-        let font_sz = ui.get_font_size();
 
-        // Toolbar is not needed in read-only mode
-        if self.modifiable() {
-            let pad: f32 = font_sz / 4.0;
-
-            // Toolbar
-            ui.with_push(
-                (
-                    (
-                        imgui::StyleVar::WindowPadding,
-                        imgui::StyleValue::Vec2(vec2(pad, pad)),
-                    ),
-                    (
-                        imgui::StyleVar::ItemSpacing,
-                        imgui::StyleValue::Vec2(vec2(0.0, 0.0)),
-                    ),
-                ),
-                || {
-                    ui.child_config(lbl("toolbar"))
-                        .child_flags(
-                            imgui::ChildFlags::AlwaysUseWindowPadding
-                                | imgui::ChildFlags::AutoResizeY,
-                        )
-                        .window_flags(imgui::WindowFlags::NoScrollbar)
-                        .with(|| {
-                            ui.with_push(
-                                (
-                                    imgui::StyleVar::ItemSpacing,
-                                    imgui::StyleValue::Vec2(vec2(font_sz / 8.0, 0.0)),
-                                ),
-                                || {
-                                    let color_active =
-                                        ui.style().color(imgui::ColorId::ButtonActive);
-                                    if ui
-                                        .image_button_with_custom_rect_config(
-                                            id("Face"),
-                                            self.icons_rect[0],
-                                            1.0,
-                                        )
-                                        .bg_col(if self.data.ui.mode == MouseMode::Face {
-                                            color_active
-                                        } else {
-                                            imgui::Color::TRANSPARENT
-                                        })
-                                        .build()
-                                    {
-                                        self.set_mouse_mode(MouseMode::Face);
-                                    }
-                                    ui.same_line();
-                                    if ui
-                                        .image_button_with_custom_rect_config(
-                                            id("Edge"),
-                                            self.icons_rect[1],
-                                            1.0,
-                                        )
-                                        .bg_col(if self.data.ui.mode == MouseMode::Edge {
-                                            color_active
-                                        } else {
-                                            imgui::Color::TRANSPARENT
-                                        })
-                                        .build()
-                                    {
-                                        self.set_mouse_mode(MouseMode::Edge);
-                                    }
-                                    ui.same_line();
-                                    if ui
-                                        .image_button_with_custom_rect_config(
-                                            id("Tab"),
-                                            self.icons_rect[2],
-                                            1.0,
-                                        )
-                                        .bg_col(if self.data.ui.mode == MouseMode::Flap {
-                                            color_active
-                                        } else {
-                                            imgui::Color::TRANSPARENT
-                                        })
-                                        .build()
-                                    {
-                                        self.set_mouse_mode(MouseMode::Flap);
-                                    }
-                                },
-                            );
-                        });
-                },
-            );
-        }
-
-        let color_hovered = ui.style().color(imgui::ColorId::ButtonHovered);
-        ui.with_push(
-            (
-                (
-                    imgui::StyleVar::ItemSpacing,
-                    imgui::StyleValue::Vec2(vec2(2.0, 2.0)),
-                ),
-                (
-                    imgui::StyleVar::WindowPadding,
-                    imgui::StyleValue::Vec2(vec2(0.0, 0.0)),
-                ),
-                (imgui::ColorId::ButtonActive, color_hovered),
-                (imgui::ColorId::Button, color_hovered),
-            ),
-            || {
-                let sz = vec2(0.0, -ui.get_frame_height());
-                ui.child_config(lbl("main_area")).size(sz).with(|| {
-                    let sz_full = ui.get_content_region_avail();
-                    if self.sz_full != sz_full {
-                        if self.sz_full.x > 1.0 {
-                            self.splitter_pos = self.splitter_pos * sz_full.x / self.sz_full.x;
-                        }
-                        self.sz_full = sz_full;
-                    }
-
-                    let scale = ui.io().display_scale();
-
-                    self.build_scene(ui, self.splitter_pos);
-                    let sz_scene = scale * ui.get_item_rect_size();
-
-                    ui.same_line();
-
-                    ui.button_config(lbl_id("", "vsplitter"))
-                        .size(vec2(font_sz / 2.0, -1.0))
-                        .build();
-                    if ui.is_item_active() {
-                        self.splitter_pos += ui.io().MouseDelta.x;
-                    }
-                    self.splitter_pos = self.splitter_pos.clamp(50.0, (sz_full.x - 50.0).max(50.0));
-                    if ui.is_item_hovered() || ui.is_item_active() {
-                        ui.set_mouse_cursor(imgui::MouseCursor::ResizeEW);
-                    }
-
-                    ui.same_line();
-
-                    self.build_paper(ui);
-                    let sz_paper = scale * Vector2::from(ui.get_item_rect_size());
-
-                    // Resize FBOs
-                    if sz_scene != self.sz_scene && sz_scene.x > 1.0 && sz_scene.y > 1.0 {
-                        self.add_rebuild(RebuildFlags::SCENE_FBO);
-                        self.sz_scene = sz_scene;
-
-                        self.data.ui.trans_scene.persp =
-                            cgmath::perspective(Deg(60.0), sz_scene.x / sz_scene.y, 1.0, 100.0);
-                        self.data.ui.trans_scene.persp_inv =
-                            self.data.ui.trans_scene.persp.invert().unwrap();
-                    }
-
-                    if sz_paper != self.sz_paper && sz_paper.x > 1.0 && sz_paper.y > 1.0 {
-                        self.add_rebuild(RebuildFlags::PAPER_FBO);
-                        self.sz_paper = sz_paper;
-
-                        self.data.ui.trans_paper.ortho = util_3d::ortho2d(sz_paper.x, sz_paper.y);
-                    }
-                });
-            },
-        );
-        advance_cursor(ui, 0.25, 0.0);
-
-        let status_text = match self.data.ui.mode {
-            MouseMode::Face => tr!(
-                "Face mode. Click to select a piece. Drag on paper to move it. Shift-drag on paper to rotate it."
-            ),
-            MouseMode::Edge => tr!(
-                "Edge mode. Click on an edge to split/join pieces. Shift-click to join a full strip of quads. Alt-click to auto-join pieces."
-            ),
-            MouseMode::Flap => tr!(
-                "Flap mode. Click on an edge to swap the side of a flap. Shift-click to hide a flap."
-            ),
-            MouseMode::ReadOnly => tr!(
-                "View mode. Click to highlight a piece. Move the mouse over an edge to highlight the matching pair."
-            ),
-        };
-        ui.text(&status_text);
+        // TOOLBAR
+        // SCENE / PAPER
+        // STATUS
 
         self.build_config_dialog(ui);
         self.build_options_dialog(ui);
         self.build_modal_error_message(ui);
         self.build_modal_file_action(ui);
         self.build_confirm_message(ui, &mut menu_action);
-        self.build_about(ui);
 
         menu_action
     }
@@ -2206,6 +1961,7 @@ impl GlobalContext {
                     });
                 }
 
+                // Toolbar is not needed in read-only mode
                 if self.modifiable() {
                     ui.separator();
 
@@ -2317,144 +2073,10 @@ impl GlobalContext {
                     });
                 }
             });
-            ui.menu_config(lbl(tr!("View"))).with(|| {
-                if ui
-                    .menu_item_config(lbl(tr!("Textures")))
-                    .shortcut("T")
-                    .enabled(self.data.papercraft().options().texture)
-                    .selected(self.data.ui.show_textures)
-                    .build()
-                {
-                    menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::ShowTextures));
-                }
-                if ui
-                    .menu_item_config(lbl(tr!("3D lines")))
-                    .shortcut("D")
-                    .selected(self.data.ui.show_3d_lines)
-                    .build()
-                {
-                    menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::Show3dLines));
-                }
-                if ui
-                    .menu_item_config(lbl(tr!("Flaps")))
-                    .shortcut("B")
-                    .selected(self.data.ui.show_flaps)
-                    .build()
-                {
-                    menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::ShowFlaps));
-                }
-                if ui
-                    .menu_item_config(lbl(tr!("X-ray selection")))
-                    .shortcut("X")
-                    .selected(self.data.ui.xray_selection)
-                    .build()
-                {
-                    menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::XraySelection));
-                }
-                if ui
-                    .menu_item_config(lbl(tr!("Texts")))
-                    .shortcut("E")
-                    .selected(self.data.ui.show_texts)
-                    .build()
-                {
-                    menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::ShowTexts));
-                }
-                if ui
-                    .menu_item_config(lbl(tr!("Paper")))
-                    .shortcut("P")
-                    .selected(self.data.ui.draw_paper)
-                    .build()
-                {
-                    menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::DrawPaper));
-                }
-                if ui
-                    .menu_item_config(lbl(tr!("Highlight overlaps")))
-                    .shortcut("H")
-                    .selected(self.data.ui.highlight_overlaps)
-                    .build()
-                {
-                    menu_action = Some(MenuAction::ToggleViewSetting(
-                        ViewSetting::HighlightOverlaps,
-                    ));
-                }
-                if ui.menu_item_config(lbl(tr!("Reset views"))).build() {
-                    menu_action = Some(MenuAction::ResetViews);
-                }
-            });
-            ui.menu_config(lbl(tr!("Help"))).with(|| {
-                if ui
-                    .menu_item_config(lbl(tr!("About...")))
-                    .selected(self.about_visible)
-                    .build()
-                {
-                    self.about_visible ^= true;
-                }
-            });
         });
 
         // Modal pop-ups should disable the shortcuts
         if !ui.is_blocking_modal() {
-            if self.modifiable() {
-                // face mode
-                if ui.shortcut_ex(imgui::Key::F5, imgui::InputFlags::RouteGlobal)
-                    || ui.shortcut_ex(imgui::Key::Num1, imgui::InputFlags::RouteGlobal)
-                {
-                    self.set_mouse_mode(MouseMode::Face);
-                }
-                // edge mode
-                if ui.shortcut_ex(imgui::Key::F6, imgui::InputFlags::RouteGlobal)
-                    || ui.shortcut_ex(imgui::Key::Num2, imgui::InputFlags::RouteGlobal)
-                {
-                    self.set_mouse_mode(MouseMode::Edge);
-                }
-                // flap mode
-                if ui.shortcut_ex(imgui::Key::F7, imgui::InputFlags::RouteGlobal)
-                    || ui.shortcut_ex(imgui::Key::Num3, imgui::InputFlags::RouteGlobal)
-                {
-                    self.set_mouse_mode(MouseMode::Flap);
-                }
-                // undo
-                if ui.shortcut_ex(
-                    (imgui::KeyMod::Ctrl, imgui::Key::Z),
-                    imgui::InputFlags::RouteGlobal,
-                ) {
-                    menu_action = Some(MenuAction::Undo);
-                }
-                // in/decrease island labels
-                if ui.shortcut_ex(imgui::Key::PageUp, imgui::InputFlags::RouteGlobal) {
-                    menu_action = Some(MenuAction::MoveLabels(MoveInOrderDirection::Backward));
-                }
-                if ui.shortcut_ex(imgui::Key::PageDown, imgui::InputFlags::RouteGlobal) {
-                    menu_action = Some(MenuAction::MoveLabels(MoveInOrderDirection::Forward));
-                }
-                // move islands to front/back of order
-                if ui.shortcut_ex(imgui::Key::Home, imgui::InputFlags::RouteGlobal) {
-                    menu_action = Some(MenuAction::MoveLabels(MoveInOrderDirection::Start));
-                }
-                if ui.shortcut_ex(imgui::Key::End, imgui::InputFlags::RouteGlobal) {
-                    menu_action = Some(MenuAction::MoveLabels(MoveInOrderDirection::End));
-                }
-                // toggle snap mode
-                if ui.shortcut_ex(imgui::Key::S, imgui::InputFlags::RouteGlobal) {
-                    self.data.ui.snap ^= true;
-                }
-                // repack pieces
-                if ui.shortcut_ex(
-                    (imgui::KeyMod::Ctrl, imgui::Key::R),
-                    imgui::InputFlags::RouteGlobal,
-                ) {
-                    menu_action = Some(MenuAction::RepackIslands {
-                        alphabetically: false,
-                    });
-                }
-            }
-            // quit
-            if ui.shortcut_ex(
-                (imgui::KeyMod::Ctrl, imgui::Key::Q),
-                imgui::InputFlags::RouteGlobal,
-            ) {
-                menu_action = Some(MenuAction::Quit(self.check_modified()));
-            }
             // open
             if ui.shortcut_ex(
                 (imgui::KeyMod::Ctrl, imgui::Key::O),
@@ -2490,38 +2112,6 @@ impl GlobalContext {
             ) {
                 menu_action = Some(MenuAction::GeneratePrintable);
             }
-            // toggle 3D x-ray
-            if ui.shortcut_ex(imgui::Key::X, imgui::InputFlags::RouteGlobal) {
-                menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::XraySelection));
-            }
-            // toggle paper overlap highlight
-            if ui.shortcut_ex(imgui::Key::H, imgui::InputFlags::RouteGlobal) {
-                menu_action = Some(MenuAction::ToggleViewSetting(
-                    ViewSetting::HighlightOverlaps,
-                ));
-            }
-            // toggle drawing paper layout
-            if ui.shortcut_ex(imgui::Key::P, imgui::InputFlags::RouteGlobal) {
-                menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::DrawPaper));
-            }
-            // toggle showing texture
-            if self.data.papercraft().options().texture
-                && ui.shortcut_ex(imgui::Key::T, imgui::InputFlags::RouteGlobal)
-            {
-                menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::ShowTextures));
-            }
-            // toggle 3D model edge lines
-            if ui.shortcut_ex(imgui::Key::D, imgui::InputFlags::RouteGlobal) {
-                menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::Show3dLines));
-            }
-            // toggle showing paper flaps
-            if ui.shortcut_ex(imgui::Key::B, imgui::InputFlags::RouteGlobal) {
-                menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::ShowFlaps));
-            }
-            // toggle showing paper piece labels
-            if ui.shortcut_ex(imgui::Key::E, imgui::InputFlags::RouteGlobal) {
-                menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::ShowTexts));
-            }
             // show/hide document properties
             if ui.shortcut_ex(imgui::Key::Enter, imgui::InputFlags::RouteGlobal) {
                 menu_action = Some(MenuAction::ToggleDocProperties {
@@ -2530,153 +2120,6 @@ impl GlobalContext {
             }
         }
         menu_action
-    }
-
-    fn build_scene(&mut self, ui: &Ui, width: f32) {
-        let w = ui
-            .child_config(lbl("scene"))
-            .size(vec2(width, 0.0))
-            .child_flags(imgui::ChildFlags::Borders)
-            .with(|| {
-                let scale = ui.io().display_scale();
-                let pos = scale * ui.get_cursor_screen_pos();
-                let dsp_size = scale * ui.io().display_size();
-
-                canvas3d(ui, &mut self.scene_ui_status);
-
-                let x = pos.x as i32;
-                let y = (dsp_size.y - pos.y) as i32;
-                let width = self.sz_scene.x as i32;
-                let height = self.sz_scene.y as i32;
-
-                let draw_list = ui.window_draw_list();
-                draw_list.add_callback({
-                    move |this| {
-                        unsafe {
-                            // blit the FBO to the real FB
-
-                            let _read_fb_binder =
-                                BinderReadFramebuffer::bind(&this.gl_fixs.fbo_scene);
-                            this.gl_fixs.gl.blit_framebuffer(
-                                0,
-                                0,
-                                width,
-                                height,
-                                x,
-                                y - height,
-                                x + width,
-                                y,
-                                glow::COLOR_BUFFER_BIT,
-                                glow::NEAREST,
-                            );
-                        }
-                    }
-                });
-            });
-        if w.is_none() {
-            self.scene_ui_status = Canvas3dStatus::default();
-        }
-    }
-
-    fn build_paper(&mut self, ui: &Ui) {
-        let r = ui
-            .child_config(lbl("paper"))
-            .child_flags(imgui::ChildFlags::Borders)
-            .with(|| {
-                let scale = ui.io().display_scale();
-                let pos = scale * ui.get_cursor_screen_pos();
-                let dsp_size = scale * ui.io().display_size();
-
-                canvas3d(ui, &mut self.paper_ui_status);
-
-                let x = pos.x as i32;
-                let y = (dsp_size.y - pos.y) as i32;
-                let width = self.sz_paper.x as i32;
-                let height = self.sz_paper.y as i32;
-
-                let draw_list = ui.window_draw_list();
-                draw_list.add_callback({
-                    move |this| {
-                        unsafe {
-                            // blit the FBO to the real FB
-                            let _read_fb_binder =
-                                BinderReadFramebuffer::bind(&this.gl_fixs.fbo_paper);
-                            this.gl_fixs.gl.blit_framebuffer(
-                                0,
-                                0,
-                                width,
-                                height,
-                                x,
-                                y - height,
-                                x + width,
-                                y,
-                                glow::COLOR_BUFFER_BIT,
-                                glow::NEAREST,
-                            );
-                        }
-                    }
-                });
-                if let Some(rect) = self.data.pre_selection_rectangle() {
-                    if !rect.is_null() {
-                        let sel_a = (pos
-                            + self
-                                .data
-                                .ui
-                                .trans_paper
-                                .paper_unclick(self.sz_paper, rect.a))
-                            / scale;
-                        let sel_b = (pos
-                            + self
-                                .data
-                                .ui
-                                .trans_paper
-                                .paper_unclick(self.sz_paper, rect.b))
-                            / scale;
-                        draw_list.add_rect_filled(
-                            sel_a,
-                            sel_b,
-                            Color::new(0.25, 0.25, 0.25, 0.5),
-                            4.0,
-                            imgui::DrawFlags::empty(),
-                        );
-                        draw_list.add_rect(
-                            sel_a,
-                            sel_b,
-                            Color::new(0.2, 0.2, 1.0, 1.0),
-                            4.0,
-                            2.0,
-                            imgui::DrawFlags::empty(),
-                        );
-                    }
-                }
-                if let Some((p0, p1, sel0)) = self.data.snapping_edge() {
-                    let p0 =
-                        (pos + self.data.ui.trans_paper.paper_unclick(self.sz_paper, p0)) / scale;
-                    let p1 =
-                        (pos + self.data.ui.trans_paper.paper_unclick(self.sz_paper, p1)) / scale;
-
-                    let c = Color::new(0.2, 0.2, 1.0, 0.50);
-                    let v = (p1 - p0).normalize_to(5.0);
-                    let p = vec2(-v.y, v.x);
-                    let mut v0 = -v;
-                    let mut v1 = v;
-                    if sel0 {
-                        v0 *= -1.0;
-                    } else {
-                        v1 *= -1.0;
-                    }
-
-                    draw_list.path_line_to(p0 - p + v0);
-                    draw_list.path_line_to(p1 - p + v1);
-                    draw_list.path_line_to(p1 + p + v1);
-                    draw_list.path_line_to(p0 + p + v0);
-                    draw_list.path_fill_convex(c, DrawFlags::RoundAll);
-                    draw_list.add_circle_filled(if sel0 { p0 } else { p1 }, 10.0, c, 0);
-                }
-            });
-        if r.is_none() {
-            self.paper_ui_status = Canvas3dStatus::default();
-        }
     }
 
     fn open_confirmation_dialog(
@@ -2835,55 +2278,6 @@ impl GlobalContext {
                 ));
                 open_file_dialog = true;
             }
-            MenuAction::ResetViews => {
-                self.data.reset_views(self.sz_scene, self.sz_paper);
-                self.add_rebuild(RebuildFlags::PAPER_REDRAW | RebuildFlags::SCENE_REDRAW);
-            }
-            MenuAction::Undo => {
-                match self.data.undo_action() {
-                    UndoResult::Model => {
-                        self.add_rebuild(RebuildFlags::all());
-                    }
-                    UndoResult::ModelAndOptions(options) => {
-                        // If the "Options" window is opened, just overwrite the values
-                        if let Some(o) = self.options_opened.as_mut() {
-                            *o = self.data.papercraft().options().clone();
-                        }
-                        self.options_applied = Some((options, false));
-                    }
-                    UndoResult::False => {}
-                }
-            }
-            MenuAction::MoveLabels(direction) => {
-                //move islands down: towards A, up: towards Z+
-                //move islands to front: A, back: Z+
-                let undo = self.data.move_selected_islands(direction);
-                if !undo.is_empty() {
-                    self.data.push_undo_action(undo);
-                    self.add_rebuild(
-                        RebuildFlags::PAPER | RebuildFlags::ISLANDS | RebuildFlags::SHOW_TEXTS,
-                    );
-                }
-            }
-            MenuAction::ReorderLabels => {
-                let undo = self.data.reorder_islands();
-                if !undo.is_empty() {
-                    self.data.push_undo_action(undo);
-                    self.add_rebuild(
-                        RebuildFlags::PAPER | RebuildFlags::ISLANDS | RebuildFlags::SHOW_TEXTS,
-                    );
-                }
-            }
-            MenuAction::Quit(confirm) => {
-                // This is handled in the main loop
-                self.quit_requested = Some(confirm);
-            }
-            MenuAction::ToggleSettings => {
-                self.config_opened = match self.config_opened {
-                    Some(_) => None,
-                    None => Some(self.config.clone()),
-                };
-            }
             MenuAction::ToggleDocProperties { ignore_changes } => {
                 match &self.options_opened {
                     // Open properties
@@ -2900,40 +2294,7 @@ impl GlobalContext {
                     _ => {}
                 }
             }
-            MenuAction::RepackIslands { alphabetically } => {
-                self.pack_islands(alphabetically);
-            }
-            MenuAction::ToggleViewSetting(ViewSetting::ShowTextures) => {
-                self.data.ui.show_textures ^= true;
-                self.add_rebuild(RebuildFlags::PAPER_REDRAW | RebuildFlags::SCENE_REDRAW);
-            }
-            MenuAction::ToggleViewSetting(ViewSetting::Show3dLines) => {
-                self.data.ui.show_3d_lines ^= true;
-                self.add_rebuild(RebuildFlags::SCENE_REDRAW | RebuildFlags::SCENE_EDGE);
-            }
-            MenuAction::ToggleViewSetting(ViewSetting::ShowFlaps) => {
-                self.data.ui.show_flaps ^= true;
-                self.add_rebuild(RebuildFlags::PAPER);
-            }
-            MenuAction::ToggleViewSetting(ViewSetting::XraySelection) => {
-                self.data.ui.xray_selection ^= true;
-                self.add_rebuild(RebuildFlags::SELECTION);
-            }
-            MenuAction::ToggleViewSetting(ViewSetting::ShowTexts) => {
-                self.data.ui.show_texts ^= true;
-                self.add_rebuild(RebuildFlags::PAPER_REDRAW);
-                if self.data.ui.show_texts {
-                    self.add_rebuild(RebuildFlags::ISLANDS | RebuildFlags::PAPER);
-                }
-            }
-            MenuAction::ToggleViewSetting(ViewSetting::DrawPaper) => {
-                self.data.ui.draw_paper ^= true;
-                self.add_rebuild(RebuildFlags::PAPER_REDRAW);
-            }
-            MenuAction::ToggleViewSetting(ViewSetting::HighlightOverlaps) => {
-                self.data.ui.highlight_overlaps ^= true;
-                self.add_rebuild(RebuildFlags::PAPER_REDRAW);
-            }
+            _ => (),
         }
 
         // There are two Wait modals and two Error modals. One pair over the FileDialog, the other to be opened directly ("Save").
@@ -3544,6 +2905,95 @@ impl GlobalContext {
             self.gl_view.scene_edge_rebuild(&inputs, &self.gl_model);
         }
     }
+
+    fn run_menu_action_egui(&mut self, menu_action: MenuAction) {
+        match menu_action {
+            MenuAction::Quit(confirm) => {
+                // This is handled elsewhere
+                self.quit_requested = Some(confirm);
+            }
+            MenuAction::ToggleSettings => {
+                self.config_opened = match self.config_opened {
+                    Some(_) => None,
+                    None => Some(self.config.clone()),
+                };
+            }
+            MenuAction::ResetViews => {
+                self.data.reset_views(self.sz_scene, self.sz_paper);
+                self.add_rebuild(RebuildFlags::PAPER_REDRAW | RebuildFlags::SCENE_REDRAW);
+            }
+            MenuAction::MoveLabels(direction) => {
+                //move islands down: towards A, up: towards Z+
+                //move islands to front: A, back: Z+
+                let undo = self.data.move_selected_islands(direction);
+                if !undo.is_empty() {
+                    self.data.push_undo_action(undo);
+                    self.add_rebuild(
+                        RebuildFlags::PAPER | RebuildFlags::ISLANDS | RebuildFlags::SHOW_TEXTS,
+                    );
+                }
+            }
+            MenuAction::ReorderLabels => {
+                let undo = self.data.reorder_islands();
+                if !undo.is_empty() {
+                    self.data.push_undo_action(undo);
+                    self.add_rebuild(
+                        RebuildFlags::PAPER | RebuildFlags::ISLANDS | RebuildFlags::SHOW_TEXTS,
+                    );
+                }
+            }
+            MenuAction::Undo => {
+                match self.data.undo_action() {
+                    UndoResult::Model => {
+                        self.add_rebuild(RebuildFlags::all());
+                    }
+                    UndoResult::ModelAndOptions(options) => {
+                        // If the "Options" window is opened, just overwrite the values
+                        if let Some(o) = self.options_opened.as_mut() {
+                            *o = self.data.papercraft().options().clone();
+                        }
+                        self.options_applied = Some((options, false));
+                    }
+                    UndoResult::False => {}
+                }
+            }
+            MenuAction::RepackIslands { alphabetically } => {
+                self.pack_islands(alphabetically);
+            }
+            MenuAction::ToggleViewSetting(ViewSetting::ShowTextures) => {
+                self.data.ui.show_textures ^= true;
+                self.add_rebuild(RebuildFlags::PAPER_REDRAW | RebuildFlags::SCENE_REDRAW);
+            }
+            MenuAction::ToggleViewSetting(ViewSetting::Show3dLines) => {
+                self.data.ui.show_3d_lines ^= true;
+                self.add_rebuild(RebuildFlags::SCENE_REDRAW | RebuildFlags::SCENE_EDGE);
+            }
+            MenuAction::ToggleViewSetting(ViewSetting::ShowFlaps) => {
+                self.data.ui.show_flaps ^= true;
+                self.add_rebuild(RebuildFlags::PAPER);
+            }
+            MenuAction::ToggleViewSetting(ViewSetting::XraySelection) => {
+                self.data.ui.xray_selection ^= true;
+                self.add_rebuild(RebuildFlags::SELECTION);
+            }
+            MenuAction::ToggleViewSetting(ViewSetting::ShowTexts) => {
+                self.data.ui.show_texts ^= true;
+                self.add_rebuild(RebuildFlags::PAPER_REDRAW);
+                if self.data.ui.show_texts {
+                    self.add_rebuild(RebuildFlags::ISLANDS | RebuildFlags::PAPER);
+                }
+            }
+            MenuAction::ToggleViewSetting(ViewSetting::DrawPaper) => {
+                self.data.ui.draw_paper ^= true;
+                self.add_rebuild(RebuildFlags::PAPER_REDRAW);
+            }
+            MenuAction::ToggleViewSetting(ViewSetting::HighlightOverlaps) => {
+                self.data.ui.highlight_overlaps ^= true;
+                self.add_rebuild(RebuildFlags::PAPER_REDRAW);
+            }
+            _ => (), // TODO
+        }
+    }
 }
 
 fn render_scene(
@@ -3841,79 +3291,6 @@ enum Canvas3dAction {
     DragEnd(MouseButton),
 }
 
-fn canvas3d(ui: &Ui, st: &mut Canvas3dStatus) {
-    let sz = ui.get_content_region_avail();
-    ui.invisible_button_config("canvas3d").size(sz).build();
-    let hovered = ui.is_item_hovered();
-    let pos = ui.get_item_rect_min();
-    let scale = ui.io().display_scale();
-    let mouse_pos = scale * (ui.get_mouse_pos() - pos);
-    let mut mouse_pos_on_drag = mouse_pos;
-
-    let action = match &st.action {
-        Canvas3dAction::Dragging(bt) => {
-            if ui.is_mouse_dragging(*bt) {
-                Canvas3dAction::Dragging(*bt)
-            } else {
-                Canvas3dAction::DragEnd(*bt)
-            }
-        }
-        Canvas3dAction::Hovering
-        | Canvas3dAction::Pressed(_)
-        | Canvas3dAction::Clicked(_)
-        | Canvas3dAction::DoubleClicked(_) => {
-            if !hovered {
-                Canvas3dAction::None
-            } else if ui.is_mouse_dragging(MouseButton::Left) {
-                Canvas3dAction::Dragging(MouseButton::Left)
-            } else if ui.is_mouse_dragging(MouseButton::Right) {
-                Canvas3dAction::Dragging(MouseButton::Right)
-            } else if ui.is_mouse_double_clicked(MouseButton::Left) {
-                Canvas3dAction::DoubleClicked(MouseButton::Left)
-            } else if ui.is_mouse_double_clicked(MouseButton::Right) {
-                Canvas3dAction::DoubleClicked(MouseButton::Right)
-            } else if ui.is_mouse_clicked(MouseButton::Left) {
-                Canvas3dAction::Clicked(MouseButton::Left)
-            } else if ui.is_mouse_clicked(MouseButton::Right) {
-                Canvas3dAction::Clicked(MouseButton::Right)
-            } else if ui.is_mouse_released(MouseButton::Left) {
-                Canvas3dAction::Released(MouseButton::Left)
-            } else if ui.is_mouse_released(MouseButton::Right) {
-                Canvas3dAction::Released(MouseButton::Right)
-            } else if ui.is_mouse_down(MouseButton::Left) {
-                Canvas3dAction::Pressed(MouseButton::Left)
-            } else if ui.is_mouse_down(MouseButton::Right) {
-                Canvas3dAction::Pressed(MouseButton::Right)
-            } else {
-                Canvas3dAction::Hovering
-            }
-        }
-        Canvas3dAction::None | Canvas3dAction::Released(_) | Canvas3dAction::DragEnd(_) => {
-            // If the mouse is entered while dragging, it does not count, as if captured by other
-            if hovered
-                && !ui.is_mouse_dragging(MouseButton::Left)
-                && !ui.is_mouse_dragging(MouseButton::Right)
-            {
-                Canvas3dAction::Hovering
-            } else {
-                Canvas3dAction::None
-            }
-        }
-    };
-
-    if let Canvas3dAction::Dragging(bt) | Canvas3dAction::DragEnd(bt) = action {
-        mouse_pos_on_drag =
-            scale * (imgui::im_to_v2(ui.io().MouseClickedPos[bt.bits() as usize]) - pos);
-    }
-
-    *st = Canvas3dStatus {
-        mouse_pos,
-        mouse_pos_on_drag,
-        action,
-        last_click: Instant::now(),
-    };
-}
-
 fn premultiply_image(img: &mut image::RgbaImage) {
     for p in img.pixels_mut() {
         let a = u32::from(p.0[3]);
@@ -3953,25 +3330,6 @@ fn load_image_from_memory(data: &[u8], premultiply: bool) -> Result<image::RgbaI
     Ok(image)
 }
 
-fn advance_cursor(ui: &Ui, x: f32, y: f32) {
-    let fx = ui.get_font_size();
-    let fy = ui.get_text_line_height_with_spacing();
-    advance_cursor_pixels(ui, fx * x, fy * y);
-}
-fn advance_cursor_pixels(ui: &Ui, x: f32, y: f32) {
-    let mut pos = ui.get_cursor_screen_pos();
-    pos.x += x;
-    pos.y += y;
-    ui.set_cursor_screen_pos(pos);
-}
-fn center_text(ui: &Ui, s: &str, w: f32) {
-    let ss = ui.calc_text_size(s);
-    let mut pos = ui.get_cursor_screen_pos();
-    pos.x += (w - ss.x) / 2.0;
-    ui.set_cursor_screen_pos(pos);
-    ui.text(s);
-}
-
 fn center_button(ui: &Ui, s: String, id: &str, w: f32) -> bool {
     let ss = ui.calc_text_size(&s);
     let pad_x = ui.style().FramePadding.x;
@@ -3979,27 +3337,6 @@ fn center_button(ui: &Ui, s: String, id: &str, w: f32) -> bool {
     pos.x += (w - ss.x) / 2.0 - pad_x;
     ui.set_cursor_screen_pos(pos);
     ui.button(lbl_id(s, id))
-}
-
-fn center_url(ui: &Ui, s: &str, id: &str, cmd: Option<&str>, w: f32) {
-    // if w is 0 it would crash
-    let w = w.max(1.0);
-    let ss = ui.calc_text_size(s);
-    let mut pos = ui.get_cursor_screen_pos();
-    let pos0 = pos;
-    pos.x += (w - ss.x) / 2.0;
-    ui.set_cursor_screen_pos(pos);
-    let color = ui.style().color(imgui::ColorId::ButtonActive);
-    ui.with_push((imgui::ColorId::Text, color), || {
-        ui.text(s);
-        ui.set_cursor_screen_pos(pos0);
-        if ui.invisible_button_config(id).size(vec2(w, ss.y)).build() {
-            let _ = opener::open_browser(cmd.unwrap_or(s));
-        }
-        if ui.is_item_hovered() {
-            ui.set_mouse_cursor(imgui::MouseCursor::Hand);
-        }
-    });
 }
 
 fn same_line_align(ui: &Ui, start: f32, x: f32) {
@@ -4702,14 +4039,18 @@ fn check_version() -> Result<(Version, String)> {
 }
 
 impl eframe::App for GlobalContext {
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {}
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok(f) = self.idle_rx.try_recv() {
+            f(self);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::Panel::top("menu").show(ui, |ui| {
-            self.build_menu_and_shortcuts_egui(ui);
-        });
+        let menu_action = egui::Panel::top("menu")
+            .show(ui, |ui| self.build_menu_and_shortcuts_egui(ui))
+            .inner;
 
-        use egui::{AtomExt, Widget};
-
+        // The toolbar
         // Each image is 48x48
         const W: f32 = 48.0 / 128.0;
         const H: f32 = 48.0 / 128.0;
@@ -4734,6 +4075,8 @@ impl eframe::App for GlobalContext {
                 })
                 .atom_size(size);
             ui.horizontal(|ui| {
+                ui.spacing_mut().button_padding = egui::Vec2::new(2.0, 2.0);
+
                 if egui::Button::new(image_0)
                     .selected(self.data.ui.mode == MouseMode::Face)
                     .ui(ui)
@@ -4756,9 +4099,9 @@ impl eframe::App for GlobalContext {
                     self.set_mouse_mode(MouseMode::Flap);
                 }
             });
-            ui.take_available_height();
         });
 
+        // The status bar
         let status_text = match self.data.ui.mode {
             MouseMode::Face => tr!(
                 "Face mode. Click to select a piece. Drag on paper to move it. Shift-drag on paper to rotate it."
@@ -4773,11 +4116,10 @@ impl eframe::App for GlobalContext {
                 "View mode. Click to highlight a piece. Move the mouse over an edge to highlight the matching pair."
             ),
         };
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.label(status_text);
-        });
+        egui::Panel::bottom("status")
+            .show(ui, |ui| egui::Label::new(status_text).truncate().ui(ui));
 
-        egui::CentralPanel::default_margins().show(ui, |ui| {
+        egui::CentralPanel::no_frame().show(ui, |ui| {
             let width = ui.available_width();
 
             egui::Panel::left("scene")
@@ -4798,66 +4140,366 @@ impl eframe::App for GlobalContext {
                 });
         });
 
-        // We now know the canvases sizes
+        self.build_about_egui(ui);
+
+        if let Some(menu_action) = menu_action {
+            self.run_menu_action_egui(menu_action);
+        }
+
+        match self.quit_requested {
+            Some(WithConfirm::Confirmed) => {
+                ui.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(WithConfirm::Requested) => {
+                let modal = egui::Modal::new(egui::Id::unique("quit")).show(ui, |ui| {
+                    ui.set_width(250.0);
+                    let (ok, cancel) = egui::Sides::new().show(
+                        ui,
+                        |ui| {
+                            ui.button(tr!("OK")).clicked()
+                                || ui.input_mut(|i| i.consume_shortcut(&SHORTCUT_OK))
+                        },
+                        |ui| ui.button(tr!("Cancel")).clicked(),
+                    );
+                    if ok {
+                        self.quit_requested = Some(WithConfirm::Confirmed);
+                    }
+                    if cancel {
+                        self.quit_requested = None;
+                    }
+                });
+                if modal.should_close() {
+                    self.quit_requested = None;
+                }
+            }
+            None => {}
+        }
+
+        // Don't close unless it is explicitly allowed
+        if self.quit_requested != Some(WithConfirm::Confirmed)
+            && ui.input(|i| i.viewport().close_requested())
+        {
+            self.quit_requested = Some(self.check_modified());
+            ui.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+
+        // Do the actual FBO rendering
         self.pre_render_egui();
     }
 }
 
+// imgui::Key::Escape
+const _SHORTCUT_CANCEL: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Escape);
+// imgui::Key::Enter
+const SHORTCUT_OK: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Enter);
+// imgui::Key::F5
+// imgui::Key::Num1
+const SHORTCUT_FACE_MODE: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::F5);
+const SHORTCUT_FACE_MODE_ALT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num1);
+// imgui::Key::F6
+// imgui::Key::Num2
+const SHORTCUT_EDGE_MODE: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::F6);
+const SHORTCUT_EDGE_MODE_ALT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num2);
+// imgui::Key::F7
+// imgui::Key::Num3
+const SHORTCUT_FLAP_MODE: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::F7);
+const SHORTCUT_FLAP_MODE_ALT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num3);
+// (imgui::KeyMod::Ctrl, imgui::Key::Z),
+const SHORTCUT_UNDO: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
+// imgui::Key::PageUp
+const SHORTCUT_ISLAND_LABEL_UP: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::PageUp);
+// imgui::Key::PageDown
+const SHORTCUT_ISLAND_LABEL_DOWN: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::PageDown);
+// imgui::Key::Home
+const SHORTCUT_ISLAND_LABEL_TOP: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Home);
+// imgui::Key::End
+const SHORTCUT_ISLAND_LABEL_BOTTOM: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::End);
+// imgui::Key::S
+const SHORTCUT_TOGGLE_SNAP: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::S);
+// (imgui::KeyMod::Ctrl, imgui::Key::R),
+const SHORTCUT_REPACK: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::R);
+// (imgui::KeyMod::Ctrl, imgui::Key::Q),
+const SHORTCUT_QUIT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Q);
+// (imgui::KeyMod::Ctrl, imgui::Key::O),
+const SHORTCUT_OPEN: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O);
+// (imgui::KeyMod::Ctrl, imgui::Key::S),
+const SHORTCUT_SAVE: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
+// (imgui::KeyMod::Ctrl | imgui::KeyMod::Shift, imgui::Key::S),
+const SHORTCUT_SAVE_AS: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
+    egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+    egui::Key::S,
+);
+// (imgui::KeyMod::Ctrl, imgui::Key::I),
+const SHORTCUT_IMPORT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::I);
+// (imgui::KeyMod::Ctrl, imgui::Key::P),
+const SHORTCUT_PRINTABLE: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::P);
+// imgui::Key::X
+const SHORTCUT_TOGGLE_X_RAY: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::X);
+// imgui::Key::H
+const SHORTCUT_TOGGLE_OVERLAP: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::H);
+// imgui::Key::P
+const SHORTCUT_TOGGLE_PAPER: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::P);
+// imgui::Key::T
+const SHORTCUT_TOGGLE_TEXTURE: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::T);
+// imgui::Key::D
+const SHORTCUT_TOGGLE_3D_LINES: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::D);
+// imgui::Key::B
+const SHORTCUT_TOGGLE_FLAPS: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::B);
+// imgui::Key::E
+const SHORTCUT_TOGGLE_TEXTS: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::E);
+
 impl GlobalContext {
-    fn build_menu_and_shortcuts_egui(&mut self, ui: &mut egui::Ui) {
+    fn build_menu_and_shortcuts_egui(&mut self, ui: &mut egui::Ui) -> Option<MenuAction> {
+        let mut menu_action = None;
+
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
-                if ui
-                    .button((
-                        "Quit",
-                        "\t",
-                        egui::RichText::new(ui.format_shortcut(&egui::KeyboardShortcut::new(
-                            egui::Modifiers::COMMAND,
-                            egui::Key::Q,
-                        )))
-                        .color(egui::Color32::GRAY),
-                    ))
+            ui.menu_button(tr!("File"), |ui| {
+                if egui::Button::new(tr!("Quit"))
+                    .shortcut_text(ui.format_shortcut(&SHORTCUT_QUIT))
+                    .ui(ui)
                     .clicked()
                 {
-                    ui.send_viewport_cmd(egui::ViewportCommand::Close);
+                    menu_action = Some(MenuAction::Quit(self.check_modified()));
+                }
+            });
+            ui.menu_button(tr!("Edit"), |ui| {
+                if self.modifiable() {
+                    if ui
+                        .add_enabled(
+                            self.data.can_undo(),
+                            egui::Button::new(tr!("Undo"))
+                                .shortcut_text(ui.format_shortcut(&SHORTCUT_UNDO)),
+                        )
+                        .clicked()
+                    {
+                        menu_action = Some(MenuAction::Undo);
+                    }
+                    ui.separator();
+                }
+                if egui::Button::new(tr!("Document properties"))
+                    .shortcut_text(ui.format_shortcut(&SHORTCUT_OK))
+                    .ui(ui)
+                    .clicked()
+                {
+                    menu_action = Some(MenuAction::ToggleDocProperties {
+                        ignore_changes: true,
+                    });
+                }
+            });
+            ui.menu_button(tr!("View"), |ui| {
+                ui.add_enabled_ui(self.data.papercraft().options().texture, |ui| {
+                    if button_with_check(
+                        ui,
+                        self.data.ui.show_textures,
+                        tr!("Textures"),
+                        Some(&SHORTCUT_TOGGLE_TEXTURE),
+                    )
+                    .clicked()
+                    {
+                        menu_action =
+                            Some(MenuAction::ToggleViewSetting(ViewSetting::ShowTextures));
+                    }
+                });
+                if button_with_check(
+                    ui,
+                    self.data.ui.show_3d_lines,
+                    tr!("3D lines"),
+                    Some(&SHORTCUT_TOGGLE_3D_LINES),
+                )
+                .clicked()
+                {
+                    menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::Show3dLines));
+                }
+                if button_with_check(
+                    ui,
+                    self.data.ui.show_flaps,
+                    tr!("Flaps"),
+                    Some(&SHORTCUT_TOGGLE_FLAPS),
+                )
+                .clicked()
+                {
+                    menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::ShowFlaps));
+                }
+                if button_with_check(
+                    ui,
+                    self.data.ui.xray_selection,
+                    tr!("X-ray selection"),
+                    Some(&SHORTCUT_TOGGLE_X_RAY),
+                )
+                .clicked()
+                {
+                    menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::XraySelection));
+                }
+                if button_with_check(
+                    ui,
+                    self.data.ui.show_texts,
+                    tr!("Texts"),
+                    Some(&SHORTCUT_TOGGLE_TEXTS),
+                )
+                .clicked()
+                {
+                    menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::ShowTexts));
+                }
+                if button_with_check(
+                    ui,
+                    self.data.ui.draw_paper,
+                    tr!("Paper"),
+                    Some(&SHORTCUT_TOGGLE_PAPER),
+                )
+                .clicked()
+                {
+                    menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::DrawPaper));
+                }
+                if button_with_check(
+                    ui,
+                    self.data.ui.highlight_overlaps,
+                    tr!("Highlight overlaps"),
+                    Some(&SHORTCUT_TOGGLE_OVERLAP),
+                )
+                .clicked()
+                {
+                    menu_action = Some(MenuAction::ToggleViewSetting(
+                        ViewSetting::HighlightOverlaps,
+                    ));
+                }
+                if egui::Button::new(tr!("Reset views")).ui(ui).clicked() {
+                    menu_action = Some(MenuAction::ResetViews);
+                }
+            });
+            ui.menu_button(tr!("Help"), |ui| {
+                if button_with_check(ui, self.about_visible, tr!("About..."), None).clicked() {
+                    self.about_visible.toggle();
                 }
             });
         });
 
-        if self.modifiable() {
+        // With modal popups or keyboard focus, disable the shortcuts
+        if ui.memory(|m| m.is_above_modal_layer(ui.layer_id())) && !ui.egui_wants_keyboard_input() {
             ui.input_mut(|i| {
-                // face mode
-                if i.consume_shortcut(&egui::KeyboardShortcut::new(
-                    egui::Modifiers::NONE,
-                    egui::Key::F5,
-                )) || i.consume_shortcut(&egui::KeyboardShortcut::new(
-                    egui::Modifiers::NONE,
-                    egui::Key::Num1,
-                )) {
-                    self.set_mouse_mode(MouseMode::Face);
+                if self.modifiable() {
+                    // face mode
+                    if i.consume_shortcut(&SHORTCUT_FACE_MODE)
+                        || i.consume_shortcut(&SHORTCUT_FACE_MODE_ALT)
+                    {
+                        self.set_mouse_mode(MouseMode::Face);
+                    }
+                    // edge mode
+                    if i.consume_shortcut(&SHORTCUT_EDGE_MODE)
+                        || i.consume_shortcut(&SHORTCUT_EDGE_MODE_ALT)
+                    {
+                        self.set_mouse_mode(MouseMode::Edge);
+                    }
+                    // flap mode
+                    if i.consume_shortcut(&SHORTCUT_FLAP_MODE)
+                        || i.consume_shortcut(&SHORTCUT_FLAP_MODE_ALT)
+                    {
+                        self.set_mouse_mode(MouseMode::Flap);
+                    }
+
+                    // undo
+                    if i.consume_shortcut(&SHORTCUT_UNDO) {
+                        menu_action = Some(MenuAction::Undo);
+                    }
+                    // in/decrease island labels
+                    if i.consume_shortcut(&SHORTCUT_ISLAND_LABEL_UP) {
+                        menu_action = Some(MenuAction::MoveLabels(MoveInOrderDirection::Backward));
+                    }
+                    if i.consume_shortcut(&SHORTCUT_ISLAND_LABEL_DOWN) {
+                        menu_action = Some(MenuAction::MoveLabels(MoveInOrderDirection::Forward));
+                    }
+                    // move islands to front/back of order
+                    if i.consume_shortcut(&SHORTCUT_ISLAND_LABEL_TOP) {
+                        menu_action = Some(MenuAction::MoveLabels(MoveInOrderDirection::Start));
+                    }
+                    if i.consume_shortcut(&SHORTCUT_ISLAND_LABEL_BOTTOM) {
+                        menu_action = Some(MenuAction::MoveLabels(MoveInOrderDirection::End));
+                    }
+                    // toggle snap mode
+                    if i.consume_shortcut(&SHORTCUT_TOGGLE_SNAP) {
+                        self.data.ui.snap ^= true;
+                    }
+                    // repack pieces
+                    if i.consume_shortcut(&SHORTCUT_REPACK) {
+                        menu_action = Some(MenuAction::RepackIslands {
+                            alphabetically: false,
+                        });
+                    }
                 }
-                // edge mode
-                if i.consume_shortcut(&egui::KeyboardShortcut::new(
-                    egui::Modifiers::NONE,
-                    egui::Key::F6,
-                )) || i.consume_shortcut(&egui::KeyboardShortcut::new(
-                    egui::Modifiers::NONE,
-                    egui::Key::Num2,
-                )) {
-                    self.set_mouse_mode(MouseMode::Edge);
+                // quit
+                /* this is by default
+                if i.consume_shortcut(&SHORTCUT_QUIT) {
+                    menu_action = Some(MenuAction::Quit(self.check_modified()));
+                } */
+
+                // toggle 3D x-ray
+                if i.consume_shortcut(&SHORTCUT_TOGGLE_X_RAY) {
+                    menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::XraySelection));
                 }
-                // flap mode
-                if i.consume_shortcut(&egui::KeyboardShortcut::new(
-                    egui::Modifiers::NONE,
-                    egui::Key::F7,
-                )) || i.consume_shortcut(&egui::KeyboardShortcut::new(
-                    egui::Modifiers::NONE,
-                    egui::Key::Num3,
-                )) {
-                    self.set_mouse_mode(MouseMode::Flap);
+                // toggle paper overlap highlight
+                if i.consume_shortcut(&SHORTCUT_TOGGLE_OVERLAP) {
+                    menu_action = Some(MenuAction::ToggleViewSetting(
+                        ViewSetting::HighlightOverlaps,
+                    ));
+                }
+                // toggle drawing paper layout
+                if i.consume_shortcut(&SHORTCUT_TOGGLE_PAPER) {
+                    menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::DrawPaper));
+                }
+                // toggle showing texture
+                if self.data.papercraft().options().texture
+                    && i.consume_shortcut(&SHORTCUT_TOGGLE_TEXTURE)
+                {
+                    menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::ShowTextures));
+                }
+                // toggle 3D model edge lines
+                if i.consume_shortcut(&SHORTCUT_TOGGLE_3D_LINES) {
+                    menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::Show3dLines));
+                }
+                // toggle showing paper flaps
+                if i.consume_shortcut(&SHORTCUT_TOGGLE_FLAPS) {
+                    menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::ShowFlaps));
+                }
+                // toggle showing paper piece labels
+                if i.consume_shortcut(&SHORTCUT_TOGGLE_TEXTS) {
+                    menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::ShowTexts));
+                }
+                // show/hide document properties
+                if i.consume_shortcut(&SHORTCUT_OK) {
+                    menu_action = Some(MenuAction::ToggleDocProperties {
+                        ignore_changes: false,
+                    });
                 }
             });
         }
+
+        menu_action
     }
 
     fn pre_render_egui(&mut self) {
@@ -5132,7 +4774,252 @@ impl GlobalContext {
                 }))
             },
         };
-        ui.painter().add(cb);
+
+        let painter = ui.painter();
+        painter.add(cb);
+
+        let pos = scale * vec2(rect.min.x, rect.min.y);
+        if let Some(sel_rect) = self.data.pre_selection_rectangle() {
+            if !sel_rect.is_null() {
+                let sel_a = (pos
+                    + self
+                        .data
+                        .ui
+                        .trans_paper
+                        .paper_unclick(self.sz_paper, sel_rect.a))
+                    / scale;
+                let sel_b = (pos
+                    + self
+                        .data
+                        .ui
+                        .trans_paper
+                        .paper_unclick(self.sz_paper, sel_rect.b))
+                    / scale;
+                painter.add(epaint::RectShape::new(
+                    egui::Rect {
+                        min: to_epos2(sel_a),
+                        max: to_epos2(sel_b),
+                    },
+                    4.0,
+                    egui::Color32::from_rgba_unmultiplied(64, 64, 64, 128),
+                    egui::Stroke::new(2.0, egui::Color32::from_rgba_unmultiplied(52, 52, 255, 255)),
+                    egui::StrokeKind::Middle,
+                ));
+            }
+        }
+        if let Some((p0, p1, sel0)) = self.data.snapping_edge() {
+            let p0 = (pos + self.data.ui.trans_paper.paper_unclick(self.sz_paper, p0)) / scale;
+            let p1 = (pos + self.data.ui.trans_paper.paper_unclick(self.sz_paper, p1)) / scale;
+
+            let c = egui::Color32::from_rgba_unmultiplied(51, 51, 255, 128);
+            let v = (p1 - p0).normalize_to(5.0);
+            let p = vec2(-v.y, v.x);
+            let mut v0 = -v;
+            let mut v1 = v;
+            if sel0 {
+                v0 *= -1.0;
+            } else {
+                v1 *= -1.0;
+            }
+
+            painter.add(epaint::PathShape::convex_polygon(
+                vec![
+                    to_epos2(p0 - p + v0),
+                    to_epos2(p1 - p + v1),
+                    to_epos2(p1 + p + v1),
+                    to_epos2(p0 + p + v0),
+                ],
+                c,
+                epaint::PathStroke::NONE,
+            ));
+            painter.add(epaint::CircleShape::filled(
+                to_epos2(if sel0 { p0 } else { p1 }),
+                10.0,
+                c,
+            ));
+        }
+    }
+
+    fn build_about_egui(&mut self, ui: &egui::Ui) {
+        egui::Window::new(tr!("About..."))
+            .id(ui.scope_id().with("about"))
+            .resizable(false)
+            .open(&mut self.about_visible)
+            .show(ui, |ui| {
+                ui.with_layout(egui::Layout::top_down(egui::Align::TOP).with_cross_align(egui::Align::Center), |ui| {
+
+                    ui.image(&self.logo_tex);
+
+                    ui.scope(|ui| {
+                        ui.style_mut().override_font_id = Some(egui::FontId::proportional(20.0));
+                        ui.label(tr!("Papercraft"));
+                    });
+
+                    ui.label("");
+
+                    ui.label(tr!("Version {}", &self.current_version));
+
+                    // Version check
+                    match &self.check_version_status {
+                        CheckVersionStatus::Checking => {
+                            ui.add_enabled(false, egui::Button::new(tr!("Checking...")));
+                        }
+                        _ => {
+                            if ui.button(tr!("Check for new version")).clicked() {
+                                self.check_version_status = CheckVersionStatus::Checking;
+                                std::thread::spawn({
+                                    let ctx = egui::Context::clone(&ui);
+                                    let idle_tx = self.idle_tx.clone();
+                                    move || {
+                                        let version = check_version();
+                                        let _ = idle_tx.send(Box::new(|this| this.new_version_result(version)));
+                                        ctx.request_repaint();
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    match &self.check_version_status {
+                        CheckVersionStatus::Error(err) => {
+                            ui.scope(|ui| {
+                                ui.style_mut().visuals.widgets.noninteractive.fg_stroke.color = egui::Color32::RED;
+                                ui.label(err);
+                            });
+                        }
+                        CheckVersionStatus::Current => {
+                            ui.scope(|ui| {
+                                ui.style_mut().visuals.widgets.noninteractive.fg_stroke.color = egui::Color32::GREEN;
+                                ui.label(tr!("Already using latest version"));
+                            });
+                        }
+                        CheckVersionStatus::Newer(version, url) => {
+                            ui.hyperlink_to(tr!("New version {} available!", version), url);
+                        }
+                        _ => {
+                            ui.label("");
+                        }
+                    }
+                    ui.label(tr!("Papercraft is a tool to unwrap 3D models")); //url
+
+                    ui.label("");
+
+                    ui.hyperlink(env!("CARGO_PKG_REPOSITORY"));
+
+                    ui.label("");
+
+                    // Keep the legal text untranslated
+                    ui.scope(|ui| {
+                        ui.style_mut().override_font_id = Some(egui::FontId::proportional(8.0));
+                        ui.label("© Copyright 2024-2027 - Rodrigo Rivas Costa");
+                        ui.label("This program comes with absolutely no warranty.");
+                        ui.hyperlink_to("See the GNU General Public License, version 3 or later for details.", "https://www.gnu.org/licenses/gpl-3.0.html");
+                    });
+                });
+            });
+        /*
+        ui.window_config(lbl_id(tr!("About..."), "about"))
+            .open(&mut self.about_visible)
+            .flags(imgui::WindowFlags::NoResize | imgui::WindowFlags::AlwaysAutoResize)
+            .with(|| {
+                let sz_full = ui.get_content_region_avail();
+                let f = ui.get_font_size();
+                let logo_height = f * 8.0;
+                let logo_rect = ui.get_custom_rect(self.logo_rect).unwrap().rect;
+                let logo_scale = logo_height / logo_rect.h as f32;
+                let logo_width = logo_rect.w as f32 * logo_scale;
+                advance_cursor_pixels(ui, (sz_full.x - logo_width) / 2.0, 0.0);
+                ui.image_with_custom_rect_config(self.logo_rect, logo_scale)
+                    .build();
+                ui.with_push(FontAndSize(self.font_default, self.font_big_size), || {
+                    center_text(ui, &tr!("Papercraft"), sz_full.x);
+                });
+
+                advance_cursor(ui, 0.0, 1.0);
+
+                // This shouldn't be needed, maybe a bug in tr!?
+                let v = &self.current_version;
+                center_text(ui, &tr!("Version {}", v), sz_full.x);
+
+                // Version check
+                match &self.check_version_status {
+                    CheckVersionStatus::Checking => {
+                        ui.with_disabled(true, || {
+                            center_button(ui, tr!("Checking..."), "check_version", sz_full.x);
+                        });
+                    }
+                    _ => {
+                        if center_button(
+                            ui,
+                            tr!("Check for new version"),
+                            "check_version",
+                            sz_full.x,
+                        ) {
+                            self.check_version_status = CheckVersionStatus::Checking;
+                            std::thread::spawn({
+                                let proxy = self.proxy.as_ref().unwrap().event_proxy().clone();
+                                move || {
+                                    let version = check_version();
+                                    let _ = proxy.run_idle(|this, args| {
+                                        this.new_version_result(version);
+                                        args.window.ping_user_input();
+                                    });
+                                }
+                            });
+                        }
+                    }
+                }
+                match &self.check_version_status {
+                    CheckVersionStatus::Error(err) => {
+                        ui.with_push((imgui::ColorId::Text, imgui::Color::RED), || {
+                            ui.text_wrapped(err);
+                        });
+                    }
+                    CheckVersionStatus::Current => {
+                        ui.with_push((imgui::ColorId::Text, imgui::Color::GREEN), || {
+                            center_text(ui, &tr!("Already using latest version"), sz_full.x);
+                        });
+                    }
+                    CheckVersionStatus::Newer(version, url) => {
+                        center_url(
+                            ui,
+                            &tr!("New version {} available!", version),
+                            "new_version_link",
+                            Some(url),
+                            sz_full.x,
+                        );
+                    }
+                    _ => {
+                        advance_cursor(ui, 0.0, 1.0);
+                    }
+                }
+
+                center_text(
+                    ui,
+                    &tr!("Papercraft is a tool to unwrap 3D models"),
+                    sz_full.x,
+                );
+                advance_cursor(ui, 0.0, 0.5);
+                center_url(ui, env!("CARGO_PKG_REPOSITORY"), "url", None, sz_full.x);
+                advance_cursor(ui, 0.0, 0.5);
+                // Keep the legal text untranslated
+                ui.with_push(FontAndSize(self.font_default, self.font_small_size), || {
+                    center_text(ui, "© Copyright 2024 - Rodrigo Rivas Costa", sz_full.x);
+                    center_text(
+                        ui,
+                        "This program comes with absolutely no warranty.",
+                        sz_full.x,
+                    );
+                    center_url(
+                        ui,
+                        "See the GNU General Public License, version 3 or later for details.",
+                        "gpl3",
+                        Some("https://www.gnu.org/licenses/gpl-3.0.html"),
+                        sz_full.x,
+                    );
+                });
+                //TODO: list third party SW
+            });
+             */
     }
 }
 
@@ -5245,4 +5132,45 @@ fn load_image_from_memory_egui(data: &[u8]) -> Result<egui::ImageData> {
     let cimg = egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_slice());
 
     Ok(cimg.into())
+}
+
+// Similar to a check-box but nicer to be added to a menu:
+// * the tick mark is to the right
+// * highlights are like those of a button, not a check
+// * there is no check frame, only the tick mark
+fn button_with_check<'a>(
+    ui: &mut egui::Ui,
+    checked: bool,
+    atoms: impl egui::IntoAtoms<'a>,
+    shortcut: Option<&egui::KeyboardShortcut>,
+) -> egui::Response {
+    let checkbox_id = egui::IdSalt::new("btn_checkbox_icon");
+    let icon_size = egui::Vec2::splat(ui.spacing().icon_width);
+
+    let mut atoms = atoms.into_atoms();
+    atoms.push_right(egui::Atom::grow());
+    if let Some(shortcut) = shortcut {
+        let txt = ui.format_shortcut(shortcut);
+        atoms.push_right(egui::WidgetText::weak(txt.into()));
+    }
+    atoms.push_right(egui::Atom::custom(checkbox_id, icon_size));
+
+    let button = egui::Button::new(atoms);
+    let atom_response = button.atom_ui(ui);
+
+    if let Some(rect) = atom_response.rect(checkbox_id) {
+        let visuals = ui.style().interact(&atom_response.response);
+        if checked {
+            let rect = rect.shrink(3.5);
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    egui::pos2(rect.left(), rect.center().y),
+                    egui::pos2(rect.center().x, rect.bottom()),
+                    egui::pos2(rect.right(), rect.top()),
+                ],
+                visuals.fg_stroke,
+            ));
+        }
+    }
+    atom_response.response
 }

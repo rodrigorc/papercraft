@@ -1939,70 +1939,6 @@ impl GlobalContext {
             });
             ui.menu_config(lbl(tr!("Edit"))).with(|| {
                 if self.modifiable() {
-                    if ui
-                        .menu_item_config(lbl(tr!("Undo")))
-                        .shortcut("Ctrl+Z")
-                        .enabled(self.data.can_undo())
-                        .build()
-                    {
-                        menu_action = Some(MenuAction::Undo);
-                    }
-                    ui.separator();
-                }
-
-                if ui
-                    .menu_item_config(lbl(tr!("Document properties")))
-                    .shortcut("Enter")
-                    .selected(self.options_opened.is_some())
-                    .build()
-                {
-                    menu_action = Some(MenuAction::ToggleDocProperties {
-                        ignore_changes: true,
-                    });
-                }
-
-                // Toolbar is not needed in read-only mode
-                if self.modifiable() {
-                    ui.separator();
-
-                    if ui
-                        .menu_item_config(lbl(tr!("Face/Island")))
-                        .shortcut("1, F5")
-                        .selected(self.data.ui.mode == MouseMode::Face)
-                        .build()
-                    {
-                        self.set_mouse_mode(MouseMode::Face);
-                    }
-                    if ui
-                        .menu_item_config(lbl(tr!("Split/Join edge")))
-                        .shortcut("2, F6")
-                        .selected(self.data.ui.mode == MouseMode::Edge)
-                        .build()
-                    {
-                        self.set_mouse_mode(MouseMode::Edge);
-                    }
-                    if ui
-                        .menu_item_config(lbl(tr!("Flaps")))
-                        .shortcut("3, F7")
-                        .selected(self.data.ui.mode == MouseMode::Flap)
-                        .build()
-                    {
-                        self.set_mouse_mode(MouseMode::Flap);
-                    }
-
-                    ui.separator();
-
-                    if ui
-                        .menu_item_config(lbl(tr!("Snap")))
-                        .shortcut("S")
-                        .selected(self.data.ui.snap)
-                        .build()
-                    {
-                        self.data.ui.snap ^= true;
-                    }
-
-                    ui.separator();
-
                     ui.menu_config(lbl(tr!("Pieces"))).with(|| {
                         let selection = self.data.has_selected_islands();
 
@@ -4312,6 +4248,59 @@ impl GlobalContext {
                         ignore_changes: true,
                     });
                 }
+                if self.modifiable() {
+                    ui.separator();
+
+                    if button_with_check(
+                        ui,
+                        self.data.ui.mode == MouseMode::Face,
+                        tr!("Face/Island"),
+                        [&SHORTCUT_FACE_MODE_ALT, &SHORTCUT_FACE_MODE],
+                    )
+                    .clicked()
+                    {
+                        self.set_mouse_mode(MouseMode::Face);
+                    }
+                    if button_with_check(
+                        ui,
+                        self.data.ui.mode == MouseMode::Edge,
+                        tr!("Split/Join edge"),
+                        [&SHORTCUT_EDGE_MODE_ALT, &SHORTCUT_EDGE_MODE],
+                    )
+                    .clicked()
+                    {
+                        self.set_mouse_mode(MouseMode::Edge);
+                    }
+                    if button_with_check(
+                        ui,
+                        self.data.ui.mode == MouseMode::Flap,
+                        tr!("Flaps"),
+                        [&SHORTCUT_FLAP_MODE_ALT, &SHORTCUT_FLAP_MODE],
+                    )
+                    .clicked()
+                    {
+                        self.set_mouse_mode(MouseMode::Flap);
+                    }
+
+                    ui.separator();
+
+                    if button_with_check(
+                        ui,
+                        self.data.ui.snap,
+                        tr!("Snap"),
+                        [&SHORTCUT_TOGGLE_SNAP],
+                    )
+                    .clicked()
+                    {
+                        self.data.ui.snap.toggle();
+                    }
+
+                    ui.separator();
+
+                    ui.menu_button(tr!("Pieces"), |ui| {
+                        //TODO
+                    });
+                }
             });
             ui.menu_button(tr!("View"), |ui| {
                 ui.add_enabled_ui(self.data.papercraft().options().texture, |ui| {
@@ -4319,7 +4308,7 @@ impl GlobalContext {
                         ui,
                         self.data.ui.show_textures,
                         tr!("Textures"),
-                        Some(&SHORTCUT_TOGGLE_TEXTURE),
+                        [&SHORTCUT_TOGGLE_TEXTURE],
                     )
                     .clicked()
                     {
@@ -4331,7 +4320,7 @@ impl GlobalContext {
                     ui,
                     self.data.ui.show_3d_lines,
                     tr!("3D lines"),
-                    Some(&SHORTCUT_TOGGLE_3D_LINES),
+                    [&SHORTCUT_TOGGLE_3D_LINES],
                 )
                 .clicked()
                 {
@@ -4341,7 +4330,7 @@ impl GlobalContext {
                     ui,
                     self.data.ui.show_flaps,
                     tr!("Flaps"),
-                    Some(&SHORTCUT_TOGGLE_FLAPS),
+                    [&SHORTCUT_TOGGLE_FLAPS],
                 )
                 .clicked()
                 {
@@ -4351,7 +4340,7 @@ impl GlobalContext {
                     ui,
                     self.data.ui.xray_selection,
                     tr!("X-ray selection"),
-                    Some(&SHORTCUT_TOGGLE_X_RAY),
+                    [&SHORTCUT_TOGGLE_X_RAY],
                 )
                 .clicked()
                 {
@@ -4361,7 +4350,7 @@ impl GlobalContext {
                     ui,
                     self.data.ui.show_texts,
                     tr!("Texts"),
-                    Some(&SHORTCUT_TOGGLE_TEXTS),
+                    [&SHORTCUT_TOGGLE_TEXTS],
                 )
                 .clicked()
                 {
@@ -4371,7 +4360,7 @@ impl GlobalContext {
                     ui,
                     self.data.ui.draw_paper,
                     tr!("Paper"),
-                    Some(&SHORTCUT_TOGGLE_PAPER),
+                    [&SHORTCUT_TOGGLE_PAPER],
                 )
                 .clicked()
                 {
@@ -4381,7 +4370,7 @@ impl GlobalContext {
                     ui,
                     self.data.ui.highlight_overlaps,
                     tr!("Highlight overlaps"),
-                    Some(&SHORTCUT_TOGGLE_OVERLAP),
+                    [&SHORTCUT_TOGGLE_OVERLAP],
                 )
                 .clicked()
                 {
@@ -4394,7 +4383,7 @@ impl GlobalContext {
                 }
             });
             ui.menu_button(tr!("Help"), |ui| {
-                if button_with_check(ui, self.about_visible, tr!("About..."), None).clicked() {
+                if button_with_check(ui, self.about_visible, tr!("About..."), []).clicked() {
                     self.about_visible.toggle();
                 }
             });
@@ -5138,19 +5127,19 @@ fn load_image_from_memory_egui(data: &[u8]) -> Result<egui::ImageData> {
 // * the tick mark is to the right
 // * highlights are like those of a button, not a check
 // * there is no check frame, only the tick mark
-fn button_with_check<'a>(
+fn button_with_check<'a, const N: usize>(
     ui: &mut egui::Ui,
     checked: bool,
     atoms: impl egui::IntoAtoms<'a>,
-    shortcut: Option<&egui::KeyboardShortcut>,
+    shortcuts: [&egui::KeyboardShortcut; N],
 ) -> egui::Response {
     let checkbox_id = egui::IdSalt::new("btn_checkbox_icon");
     let icon_size = egui::Vec2::splat(ui.spacing().icon_width);
 
     let mut atoms = atoms.into_atoms();
     atoms.push_right(egui::Atom::grow());
-    if let Some(shortcut) = shortcut {
-        let txt = ui.format_shortcut(shortcut);
+    if !shortcuts.is_empty() {
+        let txt = shortcuts.map(|sc| ui.format_shortcut(sc)).join(", ");
         atoms.push_right(egui::WidgetText::weak(txt.into()));
     }
     atoms.push_right(egui::Atom::custom(checkbox_id, icon_size));

@@ -369,6 +369,7 @@ impl easy_imgui_window::Application for Box<GlobalContext> {
         let gl_view = GlView::new(data.papercraft(), &gl_model, &gl).unwrap();
         let gl_fixs = Arc::new(build_gl_fixs(gl).unwrap());
 
+        todo!();
         let ctx = GlobalContext {
             config: config.clone(),
             gl_fixs,
@@ -444,26 +445,7 @@ impl easy_imgui_window::Application for Box<GlobalContext> {
         if let Some(new_title) = self.updated_title() {
             window.main_window().window().set_title(new_title);
         }
-        if let Some((options, push_undo)) = self.options_applied.take() {
-            self.set_papercraft_options(*options, push_undo);
-            self.add_rebuild(RebuildFlags::all());
-        }
         let imgui = window.imgui();
-        if let Some(new_config) = self.config_applied.take() {
-            self.config = new_config;
-            set_locale(&self.config.locale);
-            self.add_rebuild(RebuildFlags::all());
-
-            if self.config.light_mode {
-                imgui.style_mut().set_colors_light();
-            } else {
-                imgui.style_mut().set_colors_dark();
-            }
-            match self.config.save() {
-                Ok(_) => log::info!("Saved config {:?}", self.config),
-                Err(e) => log::error!("Error saving config {e}"),
-            }
-        }
 
         if let Some(mut op) = self.file_operation.take() {
             if let FileOperationStep::ReadyToStart = op.step {
@@ -1874,69 +1856,6 @@ impl GlobalContext {
         let mut menu_action = None;
 
         ui.with_menu_bar(|| {
-            ui.menu_config(lbl(tr!("File"))).with(|| {
-                if ui
-                    .menu_item_config(lbl(tr!("Open...")))
-                    .shortcut("Ctrl+O")
-                    .build()
-                {
-                    menu_action = Some(MenuAction::Open(self.check_modified()));
-                }
-                ui.with_disabled(self.data.papercraft().model().is_empty(), || {
-                    if ui
-                        .menu_item_config(lbl(tr!("Save")))
-                        .shortcut("Ctrl+S")
-                        .build()
-                    {
-                        menu_action = Some(MenuAction::Save);
-                    }
-                    if ui
-                        .menu_item_config(lbl(tr!("Save as...")))
-                        .shortcut("Ctrl+Shift+S")
-                        .build()
-                    {
-                        menu_action = Some(MenuAction::SaveAs);
-                    }
-                });
-                if self.modifiable() {
-                    if ui.menu_item_config(lbl(tr!("Import model..."))).build() {
-                        menu_action = Some(MenuAction::ImportModel(self.check_modified()));
-                    }
-                    if ui
-                        .menu_item_config(lbl(tr!("Update with new model...")))
-                        .shortcut("Ctrl+I")
-                        .build()
-                    {
-                        menu_action = Some(MenuAction::UpdateModel(self.check_modified()));
-                    }
-                }
-                if ui.menu_item_config(lbl(tr!("Export model..."))).build() {
-                    menu_action = Some(MenuAction::ExportObj);
-                }
-                if ui
-                    .menu_item_config(lbl(tr!("Generate Printable...")))
-                    .shortcut("Ctrl+P")
-                    .build()
-                {
-                    menu_action = Some(MenuAction::GeneratePrintable);
-                }
-                ui.separator();
-                if ui
-                    .menu_item_config(lbl(tr!("Settings...")))
-                    .selected(self.config_opened.is_some())
-                    .build()
-                {
-                    menu_action = Some(MenuAction::ToggleSettings);
-                }
-                ui.separator();
-                if ui
-                    .menu_item_config(lbl(tr!("Quit")))
-                    .shortcut("Ctrl+Q")
-                    .build()
-                {
-                    menu_action = Some(MenuAction::Quit(self.check_modified()));
-                }
-            });
             ui.menu_config(lbl(tr!("Edit"))).with(|| {
                 if self.modifiable() {
                     ui.menu_config(lbl(tr!("Pieces"))).with(|| {
@@ -2084,14 +2003,6 @@ impl GlobalContext {
         };
 
         match menu_action {
-            MenuAction::Open(WithConfirm::Requested) => {
-                self.open_confirmation_dialog(
-                    ui,
-                    &tr!("Load model"),
-                    &tr!("The model has not been saved, continue anyway?"),
-                    MenuAction::Open(WithConfirm::Confirmed),
-                );
-            }
             MenuAction::Open(WithConfirm::Confirmed) => {
                 let mut chooser = filechooser::FileChooser::new();
                 let _ = chooser.set_path(&self.last_path);
@@ -2106,12 +2017,6 @@ impl GlobalContext {
                 ));
                 open_file_dialog = true;
             }
-            MenuAction::Save => {
-                // file_name can't be None, filtered before
-                if let Some(f) = &self.file_name {
-                    self.file_operation = Some(FileOperation::new(FileAction::SaveAsCraft, f));
-                }
-            }
             MenuAction::SaveAs => {
                 let mut chooser = filechooser::FileChooser::new();
                 let _ = chooser.set_path(&self.last_path);
@@ -2123,14 +2028,6 @@ impl GlobalContext {
                     FileAction::SaveAsCraft,
                 ));
                 open_file_dialog = true;
-            }
-            MenuAction::ImportModel(WithConfirm::Requested) => {
-                self.open_confirmation_dialog(
-                    ui,
-                    &tr!("Import model"),
-                    &tr!("The model has not been saved, continue anyway?"),
-                    MenuAction::ImportModel(WithConfirm::Confirmed),
-                );
             }
             MenuAction::ImportModel(WithConfirm::Confirmed) => {
                 let mut chooser = filechooser::FileChooser::new();
@@ -2148,13 +2045,6 @@ impl GlobalContext {
                     FileAction::ImportModel,
                 ));
                 open_file_dialog = true;
-            }
-            MenuAction::UpdateModel(WithConfirm::Requested) => {
-                self.open_confirmation_dialog(ui,
-                    &tr!("Update model"),
-                    &tr!("This model is not saved and this operation cannot be undone.\nContinue anyway?"),
-                    MenuAction::UpdateModel(WithConfirm::Confirmed),
-                );
             }
             MenuAction::UpdateModel(WithConfirm::Confirmed) => {
                 let mut chooser = filechooser::FileChooser::new();
@@ -2842,8 +2732,83 @@ impl GlobalContext {
         }
     }
 
+    fn open_confirmation_dialog_egui(&mut self, title: &str, message: &str, action: MenuAction) {
+        self.confirmable_action = Some(ConfirmableAction {
+            title: title.to_owned(),
+            message: message.to_owned(),
+            action,
+        });
+    }
+
+    // Clicking Ok in a confirmable_action may trigget a MenuAction
+    fn build_confirm_message_egui(&mut self, ui: &egui::Ui, menu_action: &mut Option<MenuAction>) {
+        if let Some(action) = self.confirmable_action.take() {
+            let reply = do_modal_dialog_egui(
+                ui,
+                &action.title,
+                "Confirm",
+                &action.message,
+                Some(&tr!("Cancel")),
+                Some(&tr!("Continue")),
+            );
+            match reply {
+                Some(true) => *menu_action = Some(action.action),
+                Some(false) => (),
+                None => self.confirmable_action = Some(action),
+            }
+        }
+    }
+
     fn run_menu_action_egui(&mut self, menu_action: MenuAction) {
         match menu_action {
+            MenuAction::Open(WithConfirm::Requested) => {
+                self.open_confirmation_dialog_egui(
+                    &tr!("Load model"),
+                    &tr!("The model has not been saved, continue anyway?"),
+                    MenuAction::Open(WithConfirm::Confirmed),
+                );
+            }
+            MenuAction::Open(WithConfirm::Confirmed) => {
+                // TODO
+            }
+            MenuAction::Save => {
+                // file_name can't be None, filtered before
+                if let Some(f) = &self.file_name {
+                    self.file_operation = Some(FileOperation::new(FileAction::SaveAsCraft, f));
+                }
+            }
+            MenuAction::SaveAs => {
+                // TODO
+            }
+            MenuAction::ImportModel(WithConfirm::Requested) => {
+                self.open_confirmation_dialog_egui(
+                    &tr!("Import model"),
+                    &tr!("The model has not been saved, continue anyway?"),
+                    MenuAction::ImportModel(WithConfirm::Confirmed),
+                );
+            }
+            MenuAction::ImportModel(WithConfirm::Confirmed) => {
+                // TODO
+            }
+            MenuAction::UpdateModel(WithConfirm::Requested) => {
+                self.open_confirmation_dialog_egui(
+                    &tr!("Update model"),
+                    &tr!("This model is not saved and this operation cannot be undone.\nContinue anyway?"),
+                    MenuAction::UpdateModel(WithConfirm::Confirmed),
+                );
+            }
+            MenuAction::UpdateModel(WithConfirm::Confirmed) => {
+                // TODO
+            }
+            MenuAction::ExportObj => {
+                // TODO
+            }
+            MenuAction::GeneratePrintable => {
+                // TODO
+            }
+            MenuAction::ToggleDocProperties { ignore_changes } => {
+                // TODO
+            }
             MenuAction::Quit(confirm) => {
                 // This is handled elsewhere
                 self.quit_requested = Some(confirm);
@@ -2927,7 +2892,6 @@ impl GlobalContext {
                 self.data.ui.highlight_overlaps ^= true;
                 self.add_rebuild(RebuildFlags::PAPER_REDRAW);
             }
-            _ => (), // TODO
         }
     }
 }
@@ -3982,7 +3946,7 @@ impl eframe::App for GlobalContext {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let menu_action = egui::Panel::top("menu")
+        let mut menu_action = egui::Panel::top("menu")
             .show(ui, |ui| self.build_menu_and_shortcuts_egui(ui))
             .inner;
 
@@ -4077,6 +4041,8 @@ impl eframe::App for GlobalContext {
         });
 
         self.build_about_egui(ui);
+        self.build_config_dialog_egui(ui);
+        self.build_confirm_message_egui(ui, &mut menu_action);
 
         if let Some(menu_action) = menu_action {
             self.run_menu_action_egui(menu_action);
@@ -4087,26 +4053,12 @@ impl eframe::App for GlobalContext {
                 ui.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Some(WithConfirm::Requested) => {
-                let modal = egui::Modal::new(egui::Id::unique("quit")).show(ui, |ui| {
-                    ui.set_width(250.0);
-                    let (ok, cancel) = egui::Sides::new().show(
-                        ui,
-                        |ui| {
-                            ui.button(tr!("OK")).clicked()
-                                || ui.input_mut(|i| i.consume_shortcut(&SHORTCUT_OK))
-                        },
-                        |ui| ui.button(tr!("Cancel")).clicked(),
-                    );
-                    if ok {
-                        self.quit_requested = Some(WithConfirm::Confirmed);
-                    }
-                    if cancel {
-                        self.quit_requested = None;
-                    }
-                });
-                if modal.should_close() {
-                    self.quit_requested = None;
-                }
+                self.quit_requested = None;
+                self.open_confirmation_dialog_egui(
+                    &tr!("Quit?"),
+                    &tr!("The model has not been saved, continue anyway?"),
+                    MenuAction::Quit(WithConfirm::Confirmed),
+                );
             }
             None => {}
         }
@@ -4117,6 +4069,28 @@ impl eframe::App for GlobalContext {
         {
             self.quit_requested = Some(self.check_modified());
             ui.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+
+        if let Some((options, push_undo)) = self.options_applied.take() {
+            self.set_papercraft_options(*options, push_undo);
+            self.add_rebuild(RebuildFlags::all());
+        }
+
+        if let Some(new_config) = self.config_applied.take() {
+            self.config = new_config;
+            set_locale(&self.config.locale);
+            self.add_rebuild(RebuildFlags::all());
+
+            if self.config.light_mode {
+                ui.global_style_mut(|s| s.visuals = egui::Theme::Light.default_visuals());
+            } else {
+                ui.global_style_mut(|s| s.visuals = egui::Theme::Dark.default_visuals());
+            }
+
+            match self.config.save() {
+                Ok(_) => log::info!("Saved config {:?}", self.config),
+                Err(e) => log::error!("Error saving config {e}"),
+            }
         }
 
         // Do the actual FBO rendering
@@ -4184,7 +4158,7 @@ const SHORTCUT_SAVE_AS: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
     egui::Key::S,
 );
 // (imgui::KeyMod::Ctrl, imgui::Key::I),
-const SHORTCUT_IMPORT: egui::KeyboardShortcut =
+const SHORTCUT_UPDATE_MODEL: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::I);
 // (imgui::KeyMod::Ctrl, imgui::Key::P),
 const SHORTCUT_PRINTABLE: egui::KeyboardShortcut =
@@ -4217,6 +4191,62 @@ impl GlobalContext {
 
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button(tr!("File"), |ui| {
+                if egui::Button::new(tr!("Open..."))
+                    .shortcut_text(ui.format_shortcut(&SHORTCUT_OPEN))
+                    .ui(ui)
+                    .clicked()
+                {
+                    menu_action = Some(MenuAction::Open(self.check_modified()));
+                }
+                ui.add_enabled_ui(!self.data.papercraft().model().is_empty(), |ui| {
+                    if egui::Button::new(tr!("Save"))
+                        .shortcut_text(ui.format_shortcut(&SHORTCUT_SAVE))
+                        .ui(ui)
+                        .clicked()
+                    {
+                        menu_action = Some(MenuAction::Save);
+                    }
+                    if egui::Button::new(tr!("Save as..."))
+                        .shortcut_text(ui.format_shortcut(&SHORTCUT_SAVE_AS))
+                        .ui(ui)
+                        .clicked()
+                    {
+                        menu_action = Some(MenuAction::SaveAs);
+                    }
+                });
+                if self.modifiable() {
+                    if egui::Button::new(tr!("Import model...")).ui(ui).clicked() {
+                        menu_action = Some(MenuAction::ImportModel(self.check_modified()));
+                    }
+                    if egui::Button::new(tr!("Update with new model..."))
+                        .shortcut_text(ui.format_shortcut(&SHORTCUT_UPDATE_MODEL))
+                        .ui(ui)
+                        .clicked()
+                    {
+                        menu_action = Some(MenuAction::UpdateModel(self.check_modified()));
+                    }
+                }
+                if egui::Button::new(tr!("Export model...")).ui(ui).clicked() {
+                    menu_action = Some(MenuAction::ExportObj);
+                }
+                if egui::Button::new(tr!("Generate Printable..."))
+                    .shortcut_text(ui.format_shortcut(&SHORTCUT_PRINTABLE))
+                    .ui(ui)
+                    .clicked()
+                {
+                    menu_action = Some(MenuAction::GeneratePrintable);
+                }
+
+                ui.separator();
+
+                if button_with_check(ui, self.config_opened.is_some(), tr!("Settings..."), [])
+                    .clicked()
+                {
+                    menu_action = Some(MenuAction::ToggleSettings);
+                }
+
+                ui.separator();
+
                 if egui::Button::new(tr!("Quit"))
                     .shortcut_text(ui.format_shortcut(&SHORTCUT_QUIT))
                     .ui(ui)
@@ -4905,110 +4935,67 @@ impl GlobalContext {
                     });
                 });
             });
-        /*
-        ui.window_config(lbl_id(tr!("About..."), "about"))
-            .open(&mut self.about_visible)
-            .flags(imgui::WindowFlags::NoResize | imgui::WindowFlags::AlwaysAutoResize)
-            .with(|| {
-                let sz_full = ui.get_content_region_avail();
-                let f = ui.get_font_size();
-                let logo_height = f * 8.0;
-                let logo_rect = ui.get_custom_rect(self.logo_rect).unwrap().rect;
-                let logo_scale = logo_height / logo_rect.h as f32;
-                let logo_width = logo_rect.w as f32 * logo_scale;
-                advance_cursor_pixels(ui, (sz_full.x - logo_width) / 2.0, 0.0);
-                ui.image_with_custom_rect_config(self.logo_rect, logo_scale)
-                    .build();
-                ui.with_push(FontAndSize(self.font_default, self.font_big_size), || {
-                    center_text(ui, &tr!("Papercraft"), sz_full.x);
-                });
+    }
+    fn build_config_dialog_egui(&mut self, ui: &mut egui::Ui) {
+        let Some(config) = &mut self.config_opened else {
+            return;
+        };
+        let mut opened = true;
+        let mut applied = false;
 
-                advance_cursor(ui, 0.0, 1.0);
+        egui::Window::new(tr!("Settings"))
+            .id(ui.scope_id().with("settings"))
+            .resizable(false)
+            .open(&mut opened)
+            .show(ui, |ui| {
+                egui::Grid::new("grid").num_columns(2).show(ui, |ui| {
+                    ui.label(tr!("Language"));
 
-                // This shouldn't be needed, maybe a bug in tr!?
-                let v = &self.current_version;
-                center_text(ui, &tr!("Version {}", v), sz_full.x);
-
-                // Version check
-                match &self.check_version_status {
-                    CheckVersionStatus::Checking => {
-                        ui.with_disabled(true, || {
-                            center_button(ui, tr!("Checking..."), "check_version", sz_full.x);
-                        });
+                    let mut lang_idx = LANGUAGES
+                        .iter()
+                        .position(|(s, _)| *s == config.locale)
+                        .unwrap_or(0);
+                    if egui::ComboBox::from_id_salt(egui::IdSalt::new("lang"))
+                        .show_index(ui, &mut lang_idx, LANGUAGES.len(), |i| LANGUAGES[i].1)
+                        .changed()
+                    {
+                        config.locale = String::from(LANGUAGES[lang_idx].0);
+                        applied = true;
                     }
-                    _ => {
-                        if center_button(
-                            ui,
-                            tr!("Check for new version"),
-                            "check_version",
-                            sz_full.x,
-                        ) {
-                            self.check_version_status = CheckVersionStatus::Checking;
-                            std::thread::spawn({
-                                let proxy = self.proxy.as_ref().unwrap().event_proxy().clone();
-                                move || {
-                                    let version = check_version();
-                                    let _ = proxy.run_idle(|this, args| {
-                                        this.new_version_result(version);
-                                        args.window.ping_user_input();
-                                    });
-                                }
-                            });
+
+                    ui.end_row();
+
+                    ui.label(tr!("Theme"));
+
+                    let mut theme_idx = if config.light_mode { 1 } else { 0 };
+                    if egui::ComboBox::from_id_salt(egui::IdSalt::new("theme"))
+                        .show_index(ui, &mut theme_idx, 2, |i| {
+                            if i == 1 {
+                                tr!("Theme" => "Light")
+                            } else {
+                                tr!("Theme" => "Dark")
+                            }
+                        })
+                        .changed()
+                    {
+                        if theme_idx == 1 {
+                            config.light_mode = true;
+                        } else {
+                            config.light_mode = false;
                         }
+                        applied = true;
                     }
-                }
-                match &self.check_version_status {
-                    CheckVersionStatus::Error(err) => {
-                        ui.with_push((imgui::ColorId::Text, imgui::Color::RED), || {
-                            ui.text_wrapped(err);
-                        });
-                    }
-                    CheckVersionStatus::Current => {
-                        ui.with_push((imgui::ColorId::Text, imgui::Color::GREEN), || {
-                            center_text(ui, &tr!("Already using latest version"), sz_full.x);
-                        });
-                    }
-                    CheckVersionStatus::Newer(version, url) => {
-                        center_url(
-                            ui,
-                            &tr!("New version {} available!", version),
-                            "new_version_link",
-                            Some(url),
-                            sz_full.x,
-                        );
-                    }
-                    _ => {
-                        advance_cursor(ui, 0.0, 1.0);
-                    }
-                }
 
-                center_text(
-                    ui,
-                    &tr!("Papercraft is a tool to unwrap 3D models"),
-                    sz_full.x,
-                );
-                advance_cursor(ui, 0.0, 0.5);
-                center_url(ui, env!("CARGO_PKG_REPOSITORY"), "url", None, sz_full.x);
-                advance_cursor(ui, 0.0, 0.5);
-                // Keep the legal text untranslated
-                ui.with_push(FontAndSize(self.font_default, self.font_small_size), || {
-                    center_text(ui, "© Copyright 2024 - Rodrigo Rivas Costa", sz_full.x);
-                    center_text(
-                        ui,
-                        "This program comes with absolutely no warranty.",
-                        sz_full.x,
-                    );
-                    center_url(
-                        ui,
-                        "See the GNU General Public License, version 3 or later for details.",
-                        "gpl3",
-                        Some("https://www.gnu.org/licenses/gpl-3.0.html"),
-                        sz_full.x,
-                    );
+                    ui.end_row();
                 });
-                //TODO: list third party SW
             });
-             */
+
+        if applied {
+            self.config_applied = Some(config.clone());
+        }
+        if !opened {
+            self.config_opened = None;
+        }
     }
 }
 
@@ -5162,4 +5149,70 @@ fn button_with_check<'a, const N: usize>(
         }
     }
     atom_response.response
+}
+
+// Returns `Some(true)` if "OK", `Some(false)`, if "Cancel" or not opened, `None` if opened.
+fn do_modal_dialog_egui(
+    ui: &egui::Ui,
+    title: &str,
+    id: &str,
+    message: &str,
+    cancel: Option<&str>,
+    ok: Option<&str>,
+) -> Option<bool> {
+    let mut res = None;
+    let width_id = ui.make_persistent_id(id);
+    let mut width = 0.0_f32;
+    let mem_width = ui.data(|d| d.get_temp(width_id)).unwrap_or(0.0_f32);
+
+    let modal = egui::Modal::new(egui::Id::unique(id))
+        .frame(egui::Frame::popup(ui.style()).inner_margin(0.0))
+        .show(ui, |ui| {
+            ui.set_width(350.0);
+
+            egui::Frame::NONE
+                .fill(ui.visuals().faint_bg_color)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::Label::new(egui::WidgetText::from(title).heading().strong()).ui(ui);
+                });
+
+            egui::Frame::NONE
+                .inner_margin(ui.style().spacing.menu_margin)
+                .show(ui, |ui| {
+                    ui.label(message);
+
+                    ui.horizontal(|ui| {
+                        if let Some(cancel) = cancel {
+                            let rb = egui::Button::new(cancel)
+                                .min_size(egui::Vec2::new(mem_width, 0.0))
+                                .ui(ui);
+                            width = width.max(rb.rect.width());
+                            if rb.clicked() {
+                                res = Some(false);
+                            }
+                        }
+                        if let Some(ok) = ok {
+                            let rb = egui::Button::new(ok)
+                                .min_size(egui::Vec2::new(mem_width, 0.0))
+                                .ui(ui);
+                            width = width.max(rb.rect.width());
+                            if rb.clicked() || ui.input_mut(|i| i.consume_shortcut(&SHORTCUT_OK)) {
+                                res = Some(true);
+                            }
+                        }
+                    });
+                });
+        });
+
+    if modal.should_close() {
+        res = Some(cancel.is_none());
+    }
+    if res.is_some() {
+        ui.data_mut(|d| d.remove_temp::<f32>(width_id));
+    } else {
+        ui.data_mut(|d| d.insert_temp(width_id, width));
+    }
+    res
 }

@@ -2,10 +2,10 @@ use anyhow::{Context, Result};
 use cancel_rw::{Cancellable, CancellationGuard, CancellationToken};
 use cgmath::{Deg, Rad, Vector3, prelude::*};
 use easy_imgui_window::{
-    EventLoopExt, LocalProxy,
+    EventLoopExt,
     easy_imgui::{
-        self as imgui, Color, ColorEditFlags, MouseButton, TextureRef, TextureUniqueId, Vector2,
-        id, lbl, lbl_id, vec2,
+        self as imgui, Color, ColorEditFlags, MouseButton, TextureUniqueId, Vector2, id, lbl,
+        lbl_id, vec2,
     },
     easy_imgui_renderer::{
         Renderer,
@@ -24,7 +24,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, atomic::AtomicPtr},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tr::tr;
 use winit::{event::WindowEvent, event_loop::EventLoop};
@@ -250,7 +250,7 @@ fn create_egui_app(
             .map(|p| p.to_owned())
             .unwrap_or_default()
     } else {
-        PathBuf::new()
+        PathBuf::from(".")
     };
 
     let gl_model = GlModel::new(data.papercraft(), &gl).unwrap();
@@ -290,10 +290,9 @@ fn create_egui_app(
         current_version: Version::new(env!("CARGO_PKG_VERSION")),
         check_version_status: CheckVersionStatus::Idle,
         option_button_height: 0.0,
-        file_dialog: None,
+        file_dialog_egui: None,
         filechooser_atlas: CustomAtlas::default(),
-        file_operation: None,
-        cmd_file_operation: cmd_file_action,
+        file_operation: cmd_file_action,
         last_path,
         last_export: PathBuf::new(),
         last_export_filter: None,
@@ -302,12 +301,9 @@ fn create_egui_app(
         quit_requested: None,
         title: String::new(),
         textures_to_delete: Vec::new(),
-        proxy: None,
     };
-    let mut ctx = Box::new(ctx);
+    Box::new(ctx)
     //ctx.build_fonts(imgui.io_mut().font_atlas_mut());
-    let _ = ctx.open_craft(Path::new("examples/pikachu.craft"));
-    ctx
 }
 
 #[allow(unreachable_code, unused_variables)]
@@ -403,10 +399,9 @@ impl easy_imgui_window::Application for Box<GlobalContext> {
             current_version: Version::new(env!("CARGO_PKG_VERSION")),
             check_version_status: CheckVersionStatus::Idle,
             option_button_height: 0.0,
-            file_dialog: None,
+            file_dialog_egui: None,
             filechooser_atlas: CustomAtlas::default(),
-            file_operation: None,
-            cmd_file_operation: cmd_file_action,
+            file_operation: cmd_file_action,
             last_path,
             last_export: PathBuf::new(),
             last_export_filter: None,
@@ -415,7 +410,6 @@ impl easy_imgui_window::Application for Box<GlobalContext> {
             quit_requested: None,
             title: String::new(),
             textures_to_delete: Vec::new(),
-            proxy: Some(local_proxy),
         };
         let mut ctx = Box::new(ctx);
         ctx.build_fonts(imgui.io_mut().font_atlas_mut());
@@ -446,16 +440,6 @@ impl easy_imgui_window::Application for Box<GlobalContext> {
             window.main_window().window().set_title(new_title);
         }
         let imgui = window.imgui();
-
-        if let Some(mut op) = self.file_operation.take() {
-            if let FileOperationStep::ReadyToStart = op.step {
-                // Do the thing!
-                let res = self.run_file_action(imgui, &op);
-                op.step = FileOperationStep::Done(res);
-            }
-            self.file_operation = Some(op);
-            window.ping_user_input();
-        }
 
         if res.window_closed && self.quit_requested.is_none() {
             self.quit_requested = Some(self.check_modified());
@@ -632,19 +616,10 @@ impl FileAction {
 }
 
 #[derive(Debug)]
-enum FileOperationStep {
-    New,
-    WaitForStart(Instant),
-    ReadyToStart,
-    Done(Result<()>),
-}
-
-#[derive(Debug)]
 struct FileOperation {
     action: FileAction,
     file_name: PathBuf,
     file_format: Option<easy_imgui_filechooser::FilterId>,
-    step: FileOperationStep,
 }
 
 impl FileOperation {
@@ -660,7 +635,6 @@ impl FileOperation {
             action,
             file_name: file_name.into(),
             file_format,
-            step: FileOperationStep::New,
         }
     }
 }
@@ -710,8 +684,8 @@ struct GlobalContext {
     logo_rect: imgui::CustomRectIndex,
     icons_tex: egui::TextureHandle,
     logo_tex: egui::TextureHandle,
-    idle_tx: std::sync::mpsc::Sender<Box<dyn FnOnce(&mut GlobalContext) + Send>>,
-    idle_rx: std::sync::mpsc::Receiver<Box<dyn FnOnce(&mut GlobalContext) + Send>>,
+    idle_tx: std::sync::mpsc::Sender<Box<dyn FnOnce(&egui::Context, &mut GlobalContext) + Send>>,
+    idle_rx: std::sync::mpsc::Receiver<Box<dyn FnOnce(&egui::Context, &mut GlobalContext) + Send>>,
     data: PapercraftContext,
     file_name: Option<PathBuf>,
     rebuild: RebuildFlags,
@@ -729,11 +703,8 @@ struct GlobalContext {
     about_visible: bool,
     current_version: Version,
     check_version_status: CheckVersionStatus,
-    file_dialog: Option<FileDialog>,
+    file_dialog_egui: Option<FileDialogEgui>,
     filechooser_atlas: filechooser::CustomAtlas,
-    // Like file_action but from the command line, only used in the very first frame.
-    cmd_file_operation: Option<FileOperation>,
-    // file_operation is done out of the ui frame.
     file_operation: Option<FileOperation>,
     last_path: PathBuf,
     last_export: PathBuf,
@@ -744,22 +715,26 @@ struct GlobalContext {
     title: String,
     // If a texture is added to a window-list, but then deleted, it should be kept alive until after the render.
     textures_to_delete: Vec<glr::Texture>,
-    proxy: Option<LocalProxy<Box<GlobalContext>>>,
 }
 
-struct FileDialog {
-    chooser: filechooser::FileChooser,
+struct FileDialogEgui {
+    chooser: egui_file_dialog::FileDialog,
     preview_file: Option<PathBuf>,
     thumbnail_cancellation_guard: Option<CancellationGuard>,
-    tex: Option<(glr::Texture, Vector2)>,
+    tex: Option<(egui::TextureHandle, egui::Vec2)>,
     title: String,
     action: FileAction,
     confirm: Option<PathBuf>,
+    read_only: bool,
 }
 
-impl FileDialog {
-    fn new(chooser: filechooser::FileChooser, title: String, action: FileAction) -> FileDialog {
-        FileDialog {
+impl FileDialogEgui {
+    fn new(
+        chooser: egui_file_dialog::FileDialog,
+        title: String,
+        action: FileAction,
+    ) -> FileDialogEgui {
+        FileDialogEgui {
             chooser,
             preview_file: None,
             thumbnail_cancellation_guard: None,
@@ -767,44 +742,8 @@ impl FileDialog {
             title,
             action,
             confirm: None,
+            read_only: false,
         }
-    }
-}
-
-impl filechooser::PreviewBuilder<Box<GlobalContext>> for &Option<(glr::Texture, Vector2)> {
-    fn width(&self) -> f32 {
-        match self {
-            Some(_) => 256.0,
-            None => 0.0,
-        }
-    }
-
-    fn do_ui(&mut self, ui: &Ui, _chooser: &filechooser::FileChooser) {
-        let Some((tex, img_sz)) = self.as_ref() else {
-            return;
-        };
-        let dl = ui.window_draw_list();
-        let p1 = ui.get_cursor_screen_pos();
-        let sz = ui.get_content_region_avail();
-        let p2 = p1 + sz;
-        // Maximize the image, respecting the ratio
-        let (p1, p2) = if sz.y * img_sz.x > sz.x * img_sz.y {
-            let h2 = sz.x * img_sz.y / img_sz.x;
-            let my = (sz.y - h2) / 2.0;
-            (vec2(p1.x, p1.y + my), vec2(p2.x, p2.y - my))
-        } else {
-            let w2 = sz.y * img_sz.x / img_sz.y;
-            let mx = (sz.x - w2) / 2.0;
-            (vec2(p1.x + mx, p1.y), vec2(p2.x - mx, p2.y))
-        };
-        dl.add_image(
-            TextureRef::Id(Renderer::map_tex(tex.id())),
-            p1,
-            p2,
-            vec2(0.0, 0.0),
-            vec2(1.0, 1.0),
-            Color::WHITE,
-        );
     }
 }
 
@@ -871,97 +810,10 @@ enum MenuAction {
     ToggleViewSetting(ViewSetting),
 }
 
-// Returns `Some(true)` if "OK", `Some(false)`, if "Cancel" or not opened, `None` if opened.
-fn do_modal_dialog(
-    ui: &Ui,
-    title: &str,
-    id: &str,
-    message: &str,
-    cancel: Option<&str>,
-    ok: Option<&str>,
-) -> Option<bool> {
-    let mut output = None;
-    let mut opened = true;
-    ui.popup_modal_config(lbl_id(title, id))
-        .opened(Some(&mut opened))
-        .flags(imgui::WindowFlags::NoResize | imgui::WindowFlags::AlwaysAutoResize)
-        .with(|| {
-            let font_sz = ui.get_font_size();
-            ui.text(message);
-
-            ui.separator();
-
-            if let Some(cancel) = cancel
-                && ui
-                    .button_config(lbl_id(cancel, "cancel"))
-                    .size(vec2(font_sz * 5.5, 0.0))
-                    .build()
-                    | ui.shortcut(imgui::Key::Escape)
-            {
-                ui.close_current_popup();
-                output = Some(false);
-            }
-            if let Some(ok) = ok {
-                if cancel.is_some() {
-                    ui.same_line();
-                }
-                if ui
-                    .button_config(lbl_id(ok, "ok"))
-                    .size(vec2(font_sz * 5.5, 0.0))
-                    .build()
-                    | ui.shortcut(imgui::Key::Enter)
-                    | ui.shortcut(imgui::Key::KeypadEnter)
-                {
-                    ui.close_current_popup();
-                    output = Some(true);
-                }
-            }
-        });
-    // Close button has been pressed
-    if !opened && output.is_none() {
-        output = Some(false);
-    }
-    output
-}
-
 #[allow(clippy::collapsible_if)]
 impl GlobalContext {
     fn modifiable(&self) -> bool {
         self.data.ui.mode != MouseMode::ReadOnly
-    }
-    fn build_modal_error_message(&mut self, ui: &Ui) {
-        if let Some(error_message) = self.error_message.take() {
-            let reply = do_modal_dialog(
-                ui,
-                &tr!("Error"),
-                "error",
-                &error_message,
-                None,
-                Some(&tr!("OK")),
-            );
-            if reply.is_none() {
-                self.error_message = Some(error_message);
-            }
-        }
-    }
-
-    // Clicking Ok in a confirmable_action may trigget a MenuAction
-    fn build_confirm_message(&mut self, ui: &Ui, menu_action: &mut Option<MenuAction>) {
-        if let Some(action) = self.confirmable_action.take() {
-            let reply = do_modal_dialog(
-                ui,
-                &action.title,
-                "Confirm",
-                &action.message,
-                Some(&tr!("Cancel")),
-                Some(&tr!("Continue")),
-            );
-            match reply {
-                Some(true) => *menu_action = Some(action.action),
-                Some(false) => (),
-                None => self.confirmable_action = Some(action),
-            }
-        }
     }
 
     fn new_version_result(&mut self, version: Result<(Version, String)>) {
@@ -977,105 +829,16 @@ impl GlobalContext {
         };
     }
 
-    // Returns true if the action has just been done successfully
-    fn build_modal_file_action(&mut self, ui: &Ui) {
-        if let Some(mut file_operation) = self.file_operation.take() {
-            if let FileOperationStep::New = file_operation.step {
-                file_operation.step = FileOperationStep::WaitForStart(Instant::now());
-                ui.open_popup(id("wait"));
-            }
-
-            let title = file_operation.action.title();
-            let mut res = None;
-            // Build the modal itself
-            ui.set_next_window_size(vec2(150.0, 0.0), imgui::Cond::Once);
-            ui.popup_modal_config(lbl_id(title, "wait"))
-                .flags(imgui::WindowFlags::NoResize)
-                .with(|| {
-                    ui.text(&tr!("Please, wait..."));
-                    if let FileOperationStep::Done(done_res) = &file_operation.step {
-                        ui.close_current_popup();
-                        res = Some(done_res);
-                    }
-                });
-
-            match res {
-                None => {
-                    // keep the action pending, for now.
-                    self.file_operation = Some(file_operation);
-                }
-                Some(Ok(())) => {}
-                Some(Err(e)) => {
-                    self.error_message = Some(format!("{e:?}"));
-                    ui.open_popup(id("error"));
-                }
-            }
-        }
-    }
-
     fn build_ui(&mut self, ui: &Ui) -> Option<MenuAction> {
-        let mut menu_action = self.build_menu_and_shortcuts(ui);
-
         // TOOLBAR
         // SCENE / PAPER
         // STATUS
 
-        self.build_config_dialog(ui);
         self.build_options_dialog(ui);
-        self.build_modal_error_message(ui);
-        self.build_modal_file_action(ui);
-        self.build_confirm_message(ui, &mut menu_action);
 
-        menu_action
+        None
     }
 
-    fn build_config_dialog(&mut self, ui: &Ui) {
-        let Some(config) = self.config_opened.as_mut() else {
-            return;
-        };
-        let mut opened = true;
-        let mut applied = false;
-        ui.set_next_window_size(vec2(400.0, 200.0), imgui::Cond::Once);
-        ui.window_config(lbl_id(tr!("Settings"), "settings"))
-            .open(&mut opened)
-            .flags(imgui::WindowFlags::NoScrollbar | imgui::WindowFlags::AlwaysAutoResize)
-            .with(|| {
-                let mut cur = LANGUAGES
-                    .iter()
-                    .find(|(s, _)| *s == config.locale)
-                    .unwrap_or(&LANGUAGES[0]);
-                ui.align_text_to_frame_padding();
-                ui.text(&tr!("Language"));
-                ui.same_line();
-                if ui.combo(lbl_id("", "language"), LANGUAGES, |(_, n)| *n, &mut cur) {
-                    config.locale = String::from(cur.0);
-                    applied = true;
-                }
-                ui.align_text_to_frame_padding();
-                ui.text(&tr!("Theme"));
-                ui.same_line();
-                if ui.combo(
-                    lbl_id("", "theme"),
-                    [false, true],
-                    |b| {
-                        if b {
-                            tr!("Theme" => "Light")
-                        } else {
-                            tr!("Theme" => "Dark")
-                        }
-                    },
-                    &mut config.light_mode,
-                ) {
-                    applied = true;
-                }
-            });
-        if applied {
-            self.config_applied = Some(config.clone());
-        }
-        if !opened {
-            self.config_opened = None;
-        }
-    }
     fn build_options_dialog(&mut self, ui: &Ui) {
         let Some(options) = self.options_opened.take() else {
             return;
@@ -1852,230 +1615,10 @@ impl GlobalContext {
         }
     }
 
-    fn build_menu_and_shortcuts(&mut self, ui: &Ui) -> Option<MenuAction> {
-        let mut menu_action = None;
-
-        ui.with_menu_bar(|| {
-            ui.menu_config(lbl(tr!("Edit"))).with(|| {
-                if self.modifiable() {
-                    ui.menu_config(lbl(tr!("Pieces"))).with(|| {
-                        let selection = self.data.has_selected_islands();
-
-                        if ui
-                            .menu_item_config(lbl(tr!("Rename to previous label")))
-                            .shortcut("PageUp")
-                            .enabled(selection)
-                            .build()
-                        {
-                            menu_action =
-                                Some(MenuAction::MoveLabels(MoveInOrderDirection::Backward));
-                        }
-                        if ui
-                            .menu_item_config(lbl(tr!("Rename to next label")))
-                            .shortcut("PageDown")
-                            .enabled(selection)
-                            .build()
-                        {
-                            menu_action =
-                                Some(MenuAction::MoveLabels(MoveInOrderDirection::Forward));
-                        }
-                        if ui
-                            .menu_item_config(lbl(tr!("Rename to first label")))
-                            .shortcut("Home")
-                            .enabled(selection)
-                            .build()
-                        {
-                            menu_action = Some(MenuAction::MoveLabels(MoveInOrderDirection::Start));
-                        }
-                        if ui
-                            .menu_item_config(lbl(tr!("Rename to last label")))
-                            .shortcut("End")
-                            .enabled(selection)
-                            .build()
-                        {
-                            menu_action = Some(MenuAction::MoveLabels(MoveInOrderDirection::End));
-                        }
-
-                        ui.separator();
-
-                        if ui
-                            .menu_item_config(lbl(tr!("Repack pieces")))
-                            .shortcut("Ctrl+R")
-                            .build()
-                        {
-                            menu_action = Some(MenuAction::RepackIslands {
-                                alphabetically: false,
-                            });
-                        }
-                        if ui
-                            .menu_item_config(lbl(tr!("Repack pieces alphabetically")))
-                            .build()
-                        {
-                            menu_action = Some(MenuAction::RepackIslands {
-                                alphabetically: true,
-                            });
-                        }
-
-                        ui.separator();
-
-                        if ui
-                            .menu_item_config(lbl(tr!("Relabel from selection")))
-                            .enabled(selection)
-                            .build()
-                        {
-                            menu_action = Some(MenuAction::ReorderLabels);
-                        }
-                    });
-                }
-            });
-        });
-
-        // Modal pop-ups should disable the shortcuts
-        if !ui.is_blocking_modal() {
-            // open
-            if ui.shortcut_ex(
-                (imgui::KeyMod::Ctrl, imgui::Key::O),
-                imgui::InputFlags::RouteGlobal,
-            ) {
-                menu_action = Some(MenuAction::Open(self.check_modified()));
-            }
-            // save
-            if ui.shortcut_ex(
-                (imgui::KeyMod::Ctrl, imgui::Key::S),
-                imgui::InputFlags::RouteGlobal,
-            ) {
-                menu_action = Some(MenuAction::Save);
-            }
-            // save as ...
-            if ui.shortcut_ex(
-                (imgui::KeyMod::Ctrl | imgui::KeyMod::Shift, imgui::Key::S),
-                imgui::InputFlags::RouteGlobal,
-            ) {
-                menu_action = Some(MenuAction::SaveAs);
-            }
-            // update with new model
-            if ui.shortcut_ex(
-                (imgui::KeyMod::Ctrl, imgui::Key::I),
-                imgui::InputFlags::RouteGlobal,
-            ) {
-                menu_action = Some(MenuAction::UpdateModel(self.check_modified()));
-            }
-            //generate paper printable
-            if ui.shortcut_ex(
-                (imgui::KeyMod::Ctrl, imgui::Key::P),
-                imgui::InputFlags::RouteGlobal,
-            ) {
-                menu_action = Some(MenuAction::GeneratePrintable);
-            }
-            // show/hide document properties
-            if ui.shortcut_ex(imgui::Key::Enter, imgui::InputFlags::RouteGlobal) {
-                menu_action = Some(MenuAction::ToggleDocProperties {
-                    ignore_changes: false,
-                });
-            }
-        }
-        menu_action
-    }
-
-    fn open_confirmation_dialog(
-        &mut self,
-        ui: &Ui,
-        title: &str,
-        message: &str,
-        action: MenuAction,
-    ) {
-        self.confirmable_action = Some(ConfirmableAction {
-            title: title.to_owned(),
-            message: message.to_owned(),
-            action,
-        });
-        ui.open_popup(id("Confirm"));
-    }
-
     fn run_menu_action(&mut self, ui: &Ui, menu_action: MenuAction) {
         let mut open_file_dialog = false;
 
-        // Preprocess the action:
-        let menu_action = match (menu_action, &self.file_name) {
-            // a Save without a default file name is converted into a SaveAs
-            (MenuAction::Save, None) => MenuAction::SaveAs,
-            (action, _) => action,
-        };
-
         match menu_action {
-            MenuAction::Open(WithConfirm::Confirmed) => {
-                let mut chooser = filechooser::FileChooser::new();
-                let _ = chooser.set_path(&self.last_path);
-                chooser
-                    .add_flags(filechooser::Flags::SHOW_READ_ONLY | filechooser::Flags::MUST_EXIST);
-                chooser.add_filter(filters::craft());
-                chooser.add_filter(filters::all_files());
-                self.file_dialog = Some(FileDialog::new(
-                    chooser,
-                    tr!("Open..."),
-                    FileAction::OpenCraft,
-                ));
-                open_file_dialog = true;
-            }
-            MenuAction::SaveAs => {
-                let mut chooser = filechooser::FileChooser::new();
-                let _ = chooser.set_path(&self.last_path);
-                chooser.add_filter(filters::craft());
-                chooser.add_filter(filters::all_files());
-                self.file_dialog = Some(FileDialog::new(
-                    chooser,
-                    tr!("Save as..."),
-                    FileAction::SaveAsCraft,
-                ));
-                open_file_dialog = true;
-            }
-            MenuAction::ImportModel(WithConfirm::Confirmed) => {
-                let mut chooser = filechooser::FileChooser::new();
-                let _ = chooser.set_path(&self.last_path);
-                chooser.add_flags(filechooser::Flags::MUST_EXIST);
-                chooser.add_filter(filters::all_models());
-                chooser.add_filter(filters::wavefront());
-                chooser.add_filter(filters::pepakura());
-                chooser.add_filter(filters::stl());
-                chooser.add_filter(filters::gltf());
-                chooser.add_filter(filters::all_files());
-                self.file_dialog = Some(FileDialog::new(
-                    chooser,
-                    tr!("Import model..."),
-                    FileAction::ImportModel,
-                ));
-                open_file_dialog = true;
-            }
-            MenuAction::UpdateModel(WithConfirm::Confirmed) => {
-                let mut chooser = filechooser::FileChooser::new();
-                let _ = chooser.set_path(&self.last_path);
-                chooser.add_flags(filechooser::Flags::MUST_EXIST);
-                chooser.add_filter(filters::all_models());
-                chooser.add_filter(filters::wavefront());
-                chooser.add_filter(filters::pepakura());
-                chooser.add_filter(filters::stl());
-                chooser.add_filter(filters::gltf());
-                chooser.add_filter(filters::all_files());
-                self.file_dialog = Some(FileDialog::new(
-                    chooser,
-                    tr!("Update with new model..."),
-                    FileAction::UpdateObj,
-                ));
-                open_file_dialog = true;
-            }
-            MenuAction::ExportObj => {
-                let mut chooser = filechooser::FileChooser::new();
-                let _ = chooser.set_path(&self.last_path);
-                chooser.add_filter(filters::gltf());
-                chooser.add_filter(filters::wavefront());
-                chooser.add_filter(filters::all_files());
-                self.file_dialog = Some(FileDialog::new(
-                    chooser,
-                    tr!("Export model..."),
-                    FileAction::ExportObj,
-                ));
-                open_file_dialog = true;
-            }
             MenuAction::GeneratePrintable => {
                 use std::ffi::OsStr;
 
@@ -2097,11 +1640,13 @@ impl GlobalContext {
                 if let Some(f) = self.last_export_filter {
                     chooser.set_active_filter(f);
                 }
+                /*
                 self.file_dialog = Some(FileDialog::new(
                     chooser,
                     tr!("Generate Printable..."),
                     FileAction::GeneratePrintable,
                 ));
+                 */
                 open_file_dialog = true;
             }
             MenuAction::ToggleDocProperties { ignore_changes } => {
@@ -2129,118 +1674,9 @@ impl GlobalContext {
         }
     }
 
-    fn run_file_dialog_modal(&mut self, ui: &Ui) {
-        if let Some(mut fd) = self.file_dialog.take() {
-            let dsp_size = ui.io().display_size();
-            let min_size = 0.25 * dsp_size;
-            let max_size = 0.90 * dsp_size;
-            ui.set_next_window_size_constraints(min_size, max_size);
-            ui.set_next_window_size(0.75 * dsp_size, imgui::Cond::Once);
-            ui.popup_modal_config(lbl_id(&fd.title, "file_dialog_modal"))
-                .close_button(true)
-                .with(|| {
-                    let mut finish_file_dialog = false;
-                    let full_path = fd.chooser.selected_entry().map(|e| fd.chooser.path().join(&e.name));
-                    // The selected file has changed: cancel any previous thumbnail and start a new one
-                    if fd.preview_file != full_path {
-                        // Cancel the previous load, if any
-                        fd.thumbnail_cancellation_guard = None;
-                        // Prepare the new file
-                        fd.preview_file = full_path;
-
-                        // Skip directories
-                        if let Some(preview_file) = &fd.preview_file {
-                            let ct = CancellationToken::default();
-                            fd.thumbnail_cancellation_guard = Some(CancellationGuard(ct.clone()));
-                            std::thread::spawn({
-                                let preview_file = preview_file.clone();
-                                let proxy = self.proxy.as_ref().unwrap().event_proxy().clone();
-                                move || {
-                                    let image = load_thumbnail(&preview_file, &ct).ok();
-                                    let _ = proxy.run_idle(move |this, args| {
-                                        if this.thumbnail_loaded(preview_file, ct, image) {
-                                            args.window.ping_user_input();
-                                        }
-                                    });
-                                }
-                            });
-                        }
-                    }
-                    let chooser_options = filechooser::UiParameters::new(&self.filechooser_atlas)
-                        .with_preview(&fd.tex);
-                    let res = fd.chooser.do_ui(ui, chooser_options);
-
-                    match res {
-                        filechooser::Output::Continue => {}
-                        filechooser::Output::Cancel => {
-                            finish_file_dialog = true;
-                        }
-                        filechooser::Output::Ok => {
-                            let file_format = fd.chooser.active_filter();
-                            let file = fd.chooser.full_path(filters::ext(file_format));
-                            if let Some(path) = file.parent() {
-                                path.clone_into(&mut self.last_path);
-                            }
-                            let action = if fd.action == FileAction::OpenCraft && fd.chooser.read_only() {
-                                FileAction::OpenCraftReadOnly
-                            } else {
-                                fd.action
-                            };
-                            // A confirmation dialog is shown if the user:
-                            // * Tries to open a file that doesn't exist.
-                            // * Tries to save a file that does exist.
-                            match (action.is_save(), file.exists()) {
-                                (true, true) | (false, false) => {
-                                    ui.open_popup(id("FileDialogConfirm"));
-                                    fd.confirm = Some(file);
-                                }
-                                _ => {
-                                    finish_file_dialog = true;
-                                    self.file_operation = Some(FileOperation::new_with_file_format(action, file, file_format));
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some(confirm_name) = fd.confirm.take() {
-                        let name = confirm_name.file_name().unwrap_or_default().to_string_lossy();
-                        let reply = if fd.action.is_save() {
-                            do_modal_dialog(ui,
-                                &tr!("Overwrite?"), "FileDialogConfirm",
-                                &tr!("The file '{}' already exists!\nWould you like to overwrite it?", name),
-                                Some(&tr!("Cancel")),
-                                Some(&tr!("Continue")),
-                                )
-                        } else {
-                            do_modal_dialog(ui,
-                                &tr!("Error!"), "FileDialogConfirm",
-                                &tr!("The file '{}' doesn't exist!", name),
-                                Some(&tr!("OK")), None)
-                        };
-                        match reply {
-                            Some(true) => {
-                                finish_file_dialog = true;
-                                self.file_operation = Some(FileOperation::new_with_file_format(fd.action, confirm_name, fd.chooser.active_filter()));
-                            }
-                            Some(false) => {}
-                            None => { fd.confirm = Some(confirm_name); }
-                        }
-                    }
-                    if finish_file_dialog {
-                        ui.close_current_popup();
-                        // Store the text up to the end of the render
-                        if let Some((tex, _)) = fd.tex.take() {
-                            self.textures_to_delete.push(tex);
-                        }
-                    } else {
-                        self.file_dialog = Some(fd);
-                    }
-                });
-        }
-    }
-
-    fn thumbnail_loaded(
+    fn thumbnail_loaded_egui(
         &mut self,
+        ctx: &egui::Context,
         full_path: PathBuf,
         ct: CancellationToken,
         maybe_img: Option<image::RgbaImage>,
@@ -2248,7 +1684,8 @@ impl GlobalContext {
         if maybe_img.is_some() {
             log::info!("Thumbnail loaded {}", full_path.display());
         }
-        match self.file_dialog.as_mut() {
+
+        match self.file_dialog_egui.as_mut() {
             // If the datadialog is still opened and the proper file selected
             Some(fd)
                 if fd
@@ -2259,26 +1696,13 @@ impl GlobalContext {
                 fd.tex = match maybe_img {
                     None => None,
                     Some(img) => {
-                        let gl = &self.gl_fixs.gl;
-                        let ntex = glr::Texture::generate(gl).unwrap();
-                        unsafe {
-                            gl.bind_texture(glow::TEXTURE_2D, Some(ntex.id()));
-                            gl.tex_image_2d(
-                                glow::TEXTURE_2D,
-                                0,
-                                glow::RGBA8 as i32,
-                                img.width() as i32,
-                                img.height() as i32,
-                                0,
-                                glow::RGBA,
-                                glow::UNSIGNED_BYTE,
-                                glow::PixelUnpackData::Slice(Some(img.as_bytes())),
-                            );
-                            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
-
-                            gl.bind_texture(glow::TEXTURE_2D, None);
-                        }
-                        Some((ntex, vec2(img.width() as f32, img.height() as f32)))
+                        let size = [img.width() as _, img.height() as _];
+                        let pixels = img.as_flat_samples();
+                        let cimg =
+                            egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_slice());
+                        let tex =
+                            ctx.load_texture("thumbnail", cimg, egui::TextureOptions::default());
+                        Some((tex, egui::Vec2::new(size[0] as f32, size[1] as f32)))
                     }
                 };
                 true
@@ -2288,103 +1712,6 @@ impl GlobalContext {
                 false
             }
         }
-    }
-
-    fn run_mouse_actions(&mut self, ui: &Ui) {
-        let plus = ui.is_key_down(imgui::Key::KeypadAdd);
-        let minus = ui.is_key_down(imgui::Key::KeypadSubtract);
-        let mods = ui.key_mods();
-
-        let mouse_pos = self.scene_ui_status.mouse_pos;
-        if self.scene_ui_status.action != Canvas3dAction::None {
-            'zoom: {
-                let dz = match ui.io().MouseWheel {
-                    x if x < 0.0 || minus => 1.0 / 1.1,
-                    x if x > 0.0 || plus => 1.1,
-                    _ => break 'zoom,
-                };
-                let flags = self.data.scene_zoom(self.sz_scene, mouse_pos, dz);
-                self.add_rebuild(flags);
-            }
-        }
-        let flags = match &self.scene_ui_status.action {
-            Canvas3dAction::Hovering => self.data.scene_hover_event(self.sz_scene, mouse_pos, mods),
-            Canvas3dAction::Pressed(MouseButton::Left)
-            | Canvas3dAction::Dragging(MouseButton::Left) => self
-                .data
-                .scene_button1_click_event(self.sz_scene, mouse_pos),
-            Canvas3dAction::Pressed(MouseButton::Right)
-            | Canvas3dAction::Dragging(MouseButton::Right) => self
-                .data
-                .scene_button2_click_event(self.sz_scene, mouse_pos),
-            Canvas3dAction::DoubleClicked(MouseButton::Left) => {
-                self.data.scene_button1_dblclick_event(
-                    self.sz_scene,
-                    mouse_pos,
-                    mods,
-                    self.gl_view.paper_vertices.data(),
-                )
-            }
-            Canvas3dAction::Released(MouseButton::Left) => {
-                self.data
-                    .scene_button1_release_event(self.sz_scene, mouse_pos, mods)
-            }
-            _ => RebuildFlags::empty(),
-        };
-        self.add_rebuild(flags);
-
-        let mouse_pos = self.paper_ui_status.mouse_pos;
-        if self.paper_ui_status.action != Canvas3dAction::None {
-            'zoom: {
-                let dz = match ui.io().MouseWheel {
-                    x if x < 0.0 || minus => 1.0 / 1.1,
-                    x if x > 0.0 || plus => 1.1,
-                    _ => break 'zoom,
-                };
-                let flags = self.data.paper_zoom(self.sz_paper, mouse_pos, dz);
-                self.add_rebuild(flags);
-            }
-        }
-        let flags = match &self.paper_ui_status.action {
-            Canvas3dAction::Hovering => self.data.paper_hover_event(self.sz_paper, mouse_pos, mods),
-            Canvas3dAction::Clicked(MouseButton::Left)
-            | Canvas3dAction::DoubleClicked(MouseButton::Left) => self
-                .data
-                .paper_button1_click_event(self.sz_paper, mouse_pos, mods, self.modifiable()),
-            Canvas3dAction::Released(MouseButton::Left) => {
-                self.data
-                    .paper_button1_release_event(self.sz_paper, mouse_pos, mods)
-            }
-            Canvas3dAction::Pressed(MouseButton::Right)
-            | Canvas3dAction::Dragging(MouseButton::Right) => {
-                self.data.paper_button2_event(self.sz_paper, mouse_pos)
-            }
-            Canvas3dAction::Pressed(MouseButton::Left) => {
-                self.data.paper_button1_grab_event(
-                    self.sz_paper,
-                    mouse_pos,
-                    None,
-                    mods,
-                    /*dragging*/ false,
-                    self.gl_view.paper_vertices.data(),
-                )
-            }
-            Canvas3dAction::Dragging(MouseButton::Left) => {
-                self.data.paper_button1_grab_event(
-                    self.sz_paper,
-                    mouse_pos,
-                    Some(self.paper_ui_status.mouse_pos_on_drag),
-                    mods,
-                    /*dragging*/ true,
-                    self.gl_view.paper_vertices.data(),
-                )
-            }
-            Canvas3dAction::DragEnd(MouseButton::Left) => {
-                self.data.paper_button1_drag_complete_event()
-            }
-            _ => RebuildFlags::empty(),
-        };
-        self.add_rebuild(flags);
     }
 
     fn add_rebuild(&mut self, flags: RebuildFlags) {
@@ -2431,7 +1758,11 @@ impl GlobalContext {
             Some(&self.title)
         }
     }
-    fn run_file_action(&mut self, imgui: &imgui::Context, action: &FileOperation) -> Result<()> {
+    fn run_file_action(
+        &mut self,
+        imgui: Option<&imgui::Context>,
+        action: &FileOperation,
+    ) -> Result<()> {
         let file_name = action.file_name.as_ref();
         match action.action {
             FileAction::OpenCraft => {
@@ -2467,7 +1798,7 @@ impl GlobalContext {
             }
             FileAction::ExportObj => self.export_obj(file_name)?,
             FileAction::GeneratePrintable => {
-                self.generate_printable(imgui, file_name, action.file_format)?;
+                // TODO self.generate_printable(imgui, file_name, action.file_format)?;
             }
         }
         Ok(())
@@ -2752,14 +2083,21 @@ impl GlobalContext {
                 Some(&tr!("Continue")),
             );
             match reply {
-                Some(true) => *menu_action = Some(action.action),
-                Some(false) => (),
-                None => self.confirmable_action = Some(action),
+                ModalResult::Closed(true) => *menu_action = Some(action.action),
+                ModalResult::Closed(false) => (),
+                _ => self.confirmable_action = Some(action),
             }
         }
     }
 
     fn run_menu_action_egui(&mut self, menu_action: MenuAction) {
+        // Preprocess the action:
+        let menu_action = match (menu_action, &self.file_name) {
+            // a Save without a default file name is converted into a SaveAs
+            (MenuAction::Save, None) => MenuAction::SaveAs,
+            (action, _) => action,
+        };
+
         match menu_action {
             MenuAction::Open(WithConfirm::Requested) => {
                 self.open_confirmation_dialog_egui(
@@ -2769,7 +2107,18 @@ impl GlobalContext {
                 );
             }
             MenuAction::Open(WithConfirm::Confirmed) => {
-                // TODO
+                let mut fdc = egui_file_dialog::FileDialogConfig::default();
+                fdc.initial_directory = dbg!(self.last_path.clone());
+                fdc.file_filters.push(filters::craft_egui());
+                fdc.default_file_filter = Some(fdc.file_filters[0].name.clone());
+
+                let mut chooser = egui_file_dialog::FileDialog::with_config(fdc);
+                chooser.pick_file();
+                self.file_dialog_egui = Some(FileDialogEgui::new(
+                    chooser,
+                    tr!("Open..."),
+                    FileAction::OpenCraft,
+                ));
             }
             MenuAction::Save => {
                 // file_name can't be None, filtered before
@@ -2778,7 +2127,19 @@ impl GlobalContext {
                 }
             }
             MenuAction::SaveAs => {
-                // TODO
+                let mut fdc = egui_file_dialog::FileDialogConfig::default();
+                fdc.initial_directory = self.last_path.clone();
+                fdc.save_extensions.push(filters::save_craft_egui());
+                fdc.default_save_extension = Some(fdc.save_extensions[0].name.clone());
+                fdc.default_file_name = String::new();
+
+                let mut chooser = egui_file_dialog::FileDialog::with_config(fdc);
+                chooser.save_file();
+                self.file_dialog_egui = Some(FileDialogEgui::new(
+                    chooser,
+                    tr!("Save as..."),
+                    FileAction::SaveAsCraft,
+                ));
             }
             MenuAction::ImportModel(WithConfirm::Requested) => {
                 self.open_confirmation_dialog_egui(
@@ -2788,7 +2149,22 @@ impl GlobalContext {
                 );
             }
             MenuAction::ImportModel(WithConfirm::Confirmed) => {
-                // TODO
+                let mut fdc = egui_file_dialog::FileDialogConfig::default();
+                fdc.initial_directory = self.last_path.clone();
+                fdc.file_filters.push(filters::all_models_egui());
+                fdc.file_filters.push(filters::wavefront_egui());
+                fdc.file_filters.push(filters::pepakura_egui());
+                fdc.file_filters.push(filters::stl_egui());
+                fdc.file_filters.push(filters::gltf_egui());
+                fdc.default_file_filter = Some(fdc.file_filters[0].name.clone());
+
+                let mut chooser = egui_file_dialog::FileDialog::with_config(fdc);
+                chooser.pick_file();
+                self.file_dialog_egui = Some(FileDialogEgui::new(
+                    chooser,
+                    tr!("Import model..."),
+                    FileAction::ImportModel,
+                ));
             }
             MenuAction::UpdateModel(WithConfirm::Requested) => {
                 self.open_confirmation_dialog_egui(
@@ -2798,10 +2174,40 @@ impl GlobalContext {
                 );
             }
             MenuAction::UpdateModel(WithConfirm::Confirmed) => {
-                // TODO
+                let mut fdc = egui_file_dialog::FileDialogConfig::default();
+                fdc.initial_directory = self.last_path.clone();
+                fdc.file_filters.push(filters::all_models_egui());
+                fdc.file_filters.push(filters::wavefront_egui());
+                fdc.file_filters.push(filters::pepakura_egui());
+                fdc.file_filters.push(filters::stl_egui());
+                fdc.file_filters.push(filters::gltf_egui());
+                fdc.default_file_filter = Some(fdc.file_filters[0].name.clone());
+
+                let mut chooser = egui_file_dialog::FileDialog::with_config(fdc);
+                chooser.pick_file();
+
+                self.file_dialog_egui = Some(FileDialogEgui::new(
+                    chooser,
+                    tr!("Update with new model..."),
+                    FileAction::UpdateObj,
+                ));
             }
             MenuAction::ExportObj => {
-                // TODO
+                let mut fdc = egui_file_dialog::FileDialogConfig::default();
+                fdc.initial_directory = self.last_path.clone();
+                fdc.save_extensions.push(filters::save_gltf_egui());
+                //TODO gltf_bin vs gltf_text
+                fdc.save_extensions.push(filters::save_wavefront_egui());
+                fdc.default_save_extension = Some(fdc.save_extensions[0].name.clone());
+                fdc.default_file_name = String::new();
+
+                let mut chooser = egui_file_dialog::FileDialog::with_config(fdc);
+                chooser.save_file();
+                self.file_dialog_egui = Some(FileDialogEgui::new(
+                    chooser,
+                    tr!("Export model..."),
+                    FileAction::ExportObj,
+                ));
             }
             MenuAction::GeneratePrintable => {
                 // TODO
@@ -3432,28 +2838,9 @@ impl imgui::UiBuilder for Box<GlobalContext> {
                 (imgui::StyleVar::WindowRounding, imgui::StyleValue::F32(0.0)),
             ))
             .with(|| {
-                if let Some(cmd_file_operation) = self.cmd_file_operation.take() {
-                    self.file_operation = Some(cmd_file_operation);
-                }
-
                 let menu_action = self.build_ui(ui);
                 if let Some(menu_action) = menu_action {
                     self.run_menu_action(ui, menu_action);
-                }
-                self.run_mouse_actions(ui);
-                self.run_file_dialog_modal(ui);
-
-                match self.quit_requested {
-                    Some(WithConfirm::Requested) => {
-                        self.quit_requested = None;
-                        self.open_confirmation_dialog(
-                            ui,
-                            &tr!("Quit?"),
-                            &tr!("The model has not been saved, continue anyway?"),
-                            MenuAction::Quit(WithConfirm::Confirmed),
-                        );
-                    }
-                    _ => (),
                 }
             });
 
@@ -3471,21 +2858,6 @@ impl imgui::UiBuilder for Box<GlobalContext> {
         if self.data.ui.show_texts {
             // SHOW_TEXTS is handled a bit differently.
             self.rebuild |= RebuildFlags::SHOW_TEXTS;
-        }
-
-        // Check if there is a file operation ready
-        if let Some(op) = self.file_operation.as_mut()
-            && let FileOperationStep::WaitForStart(instant) = op.step
-            && instant.elapsed() > Duration::from_millis(250)
-        {
-            op.step = FileOperationStep::ReadyToStart;
-            if op.action == FileAction::GeneratePrintable {
-                // Rebuild everything, to build a printable, just in case.
-                // It must be done during the ImGui frame to be able to create glyphs.
-                // Doing it in just the very last frame we are sure that all atlas textures are
-                // valid during the export.
-                self.rebuild = RebuildFlags::all();
-            }
         }
 
         self.prepare_render(Some(ui), self.rebuild);
@@ -3730,6 +3102,8 @@ impl TextHelper<'_> {
 }
 
 mod filters {
+    use std::path::Path;
+
     use easy_imgui_filechooser::{Filter, FilterId, Pattern};
     use tr::tr;
 
@@ -3760,60 +3134,106 @@ mod filters {
         Some(ext)
     }
 
-    pub fn craft() -> Filter {
-        Filter {
-            id: CRAFT,
-            text: tr!("Papercraft") + " (*.craft)",
-            globs: vec![Pattern::new("*.craft").unwrap()],
+    pub fn craft_egui() -> egui_file_dialog::FileFilter {
+        let name = tr!("Papercraft") + " (.craft)";
+        let id = egui::Id::unique("craft");
+        egui_file_dialog::FileFilter {
+            id,
+            name,
+            filter: egui_file_dialog::Filter::new(|path: &Path| {
+                path.extension().unwrap_or_default() == "craft"
+            }),
+        }
+    }
+    pub fn save_craft_egui() -> egui_file_dialog::SaveExtension {
+        let name = tr!("Papercraft");
+        let id = egui::Id::unique("craft");
+        egui_file_dialog::SaveExtension {
+            id,
+            name,
+            file_extension: String::from("craft"),
         }
     }
 
-    pub fn all_models() -> Filter {
-        Filter {
-            id: ALL_MODELS,
-            text: tr!("All models") + " (*.obj *.pdo *.stl *.gltf *.glb)",
-            globs: vec![
-                Pattern::new("*.obj").unwrap(),
-                Pattern::new("*.pdo").unwrap(),
-                Pattern::new("*.stl").unwrap(),
-                Pattern::new("*.gltf").unwrap(),
-                Pattern::new("*.glb").unwrap(),
-            ],
+    pub fn all_models_egui() -> egui_file_dialog::FileFilter {
+        let name = tr!("All models") + " (.obj .pdo .stl .gltf .glb)";
+        let id = egui::Id::unique("all-models");
+        egui_file_dialog::FileFilter {
+            id,
+            name,
+            filter: egui_file_dialog::Filter::new(|path: &Path| {
+                let ext = path.extension().unwrap_or_default();
+                ext == "obj" || ext == "pdo" || ext == "stl" || ext == "gltf" || ext == "glb"
+            }),
         }
     }
 
-    pub fn wavefront() -> Filter {
-        Filter {
-            id: WAVEFRONT,
-            text: tr!("Wavefront") + " (*.obj)",
-            globs: vec![Pattern::new("*.obj").unwrap()],
+    pub fn wavefront_egui() -> egui_file_dialog::FileFilter {
+        let name = tr!("Wavefront") + " (.obj)";
+        let id = egui::Id::unique("wavefront");
+        egui_file_dialog::FileFilter {
+            id,
+            name,
+            filter: egui_file_dialog::Filter::new(|path: &Path| {
+                path.extension().unwrap_or_default() == "obj"
+            }),
         }
     }
 
-    pub fn pepakura() -> Filter {
-        Filter {
-            id: PEPAKURA,
-            text: tr!("Pepakura") + " (*.pdo)",
-            globs: vec![Pattern::new("*.pdo").unwrap()],
+    pub fn save_wavefront_egui() -> egui_file_dialog::SaveExtension {
+        let name = tr!("Wavefront");
+        let id = egui::Id::unique("wavefront");
+        egui_file_dialog::SaveExtension {
+            id,
+            name,
+            file_extension: String::from("obj"),
         }
     }
 
-    pub fn stl() -> Filter {
-        Filter {
-            id: STL,
-            text: tr!("Stl") + " (*.stl)",
-            globs: vec![Pattern::new("*.stl").unwrap()],
+    pub fn pepakura_egui() -> egui_file_dialog::FileFilter {
+        let name = tr!("Pepakura") + " (.pdo)";
+        let id = egui::Id::unique("pepakura");
+        egui_file_dialog::FileFilter {
+            id,
+            name,
+            filter: egui_file_dialog::Filter::new(|path: &Path| {
+                path.extension().unwrap_or_default() == "pdo"
+            }),
         }
     }
 
-    pub fn gltf() -> Filter {
-        Filter {
-            id: GLTF,
-            text: tr!("glTF") + " (*.glb *.gltf)",
-            globs: vec![
-                Pattern::new("*.glb").unwrap(),
-                Pattern::new("*.gltf").unwrap(),
-            ],
+    pub fn stl_egui() -> egui_file_dialog::FileFilter {
+        let name = tr!("Stl") + " (.stl)";
+        let id = egui::Id::unique("stl");
+        egui_file_dialog::FileFilter {
+            id,
+            name,
+            filter: egui_file_dialog::Filter::new(|path: &Path| {
+                path.extension().unwrap_or_default() == "stl"
+            }),
+        }
+    }
+
+    pub fn gltf_egui() -> egui_file_dialog::FileFilter {
+        let name = tr!("glTF") + " (.glb .gltf)";
+        let id = egui::Id::unique("gltf");
+        egui_file_dialog::FileFilter {
+            id,
+            name,
+            filter: egui_file_dialog::Filter::new(|path: &Path| {
+                let ext = path.extension().unwrap_or_default();
+                ext == "glb" || ext == "gltf"
+            }),
+        }
+    }
+
+    pub fn save_gltf_egui() -> egui_file_dialog::SaveExtension {
+        let name = tr!("glTF");
+        let id = egui::Id::unique("gltf");
+        egui_file_dialog::SaveExtension {
+            id,
+            name,
+            file_extension: String::from("glb"),
         }
     }
 
@@ -3939,9 +3359,9 @@ fn check_version() -> Result<(Version, String)> {
 }
 
 impl eframe::App for GlobalContext {
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(f) = self.idle_rx.try_recv() {
-            f(self);
+            f(ctx, self);
         }
     }
 
@@ -3950,56 +3370,58 @@ impl eframe::App for GlobalContext {
             .show(ui, |ui| self.build_menu_and_shortcuts_egui(ui))
             .inner;
 
-        // The toolbar
-        // Each image is 48x48
-        const W: f32 = 48.0 / 128.0;
-        const H: f32 = 48.0 / 128.0;
-        let size = egui::Vec2::new(48.0, 48.0);
-        egui::Panel::top("toolbar").show(ui, |ui| {
-            let image_0 = egui::Image::new(&self.icons_tex)
-                .uv(egui::Rect {
-                    min: egui::Pos2::new(0.0, 0.0),
-                    max: egui::Pos2::new(W, H),
-                })
-                .atom_size(size);
-            let image_1 = egui::Image::new(&self.icons_tex)
-                .uv(egui::Rect {
-                    min: egui::Pos2::new(W, 0.0),
-                    max: egui::Pos2::new(2.0 * W, H),
-                })
-                .atom_size(size);
-            let image_2 = egui::Image::new(&self.icons_tex)
-                .uv(egui::Rect {
-                    min: egui::Pos2::new(0.0, H),
-                    max: egui::Pos2::new(W, 2.0 * H),
-                })
-                .atom_size(size);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().button_padding = egui::Vec2::new(2.0, 2.0);
+        if self.modifiable() {
+            // The toolbar
+            // Each image is 48x48
+            const W: f32 = 48.0 / 128.0;
+            const H: f32 = 48.0 / 128.0;
+            let size = egui::Vec2::new(48.0, 48.0);
+            egui::Panel::top("toolbar").show(ui, |ui| {
+                let image_0 = egui::Image::new(&self.icons_tex)
+                    .uv(egui::Rect {
+                        min: egui::Pos2::new(0.0, 0.0),
+                        max: egui::Pos2::new(W, H),
+                    })
+                    .atom_size(size);
+                let image_1 = egui::Image::new(&self.icons_tex)
+                    .uv(egui::Rect {
+                        min: egui::Pos2::new(W, 0.0),
+                        max: egui::Pos2::new(2.0 * W, H),
+                    })
+                    .atom_size(size);
+                let image_2 = egui::Image::new(&self.icons_tex)
+                    .uv(egui::Rect {
+                        min: egui::Pos2::new(0.0, H),
+                        max: egui::Pos2::new(W, 2.0 * H),
+                    })
+                    .atom_size(size);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().button_padding = egui::Vec2::new(2.0, 2.0);
 
-                if egui::Button::new(image_0)
-                    .selected(self.data.ui.mode == MouseMode::Face)
-                    .ui(ui)
-                    .clicked()
-                {
-                    self.set_mouse_mode(MouseMode::Face);
-                }
-                if egui::Button::new(image_1)
-                    .selected(self.data.ui.mode == MouseMode::Edge)
-                    .ui(ui)
-                    .clicked()
-                {
-                    self.set_mouse_mode(MouseMode::Edge);
-                }
-                if egui::Button::new(image_2)
-                    .selected(self.data.ui.mode == MouseMode::Flap)
-                    .ui(ui)
-                    .clicked()
-                {
-                    self.set_mouse_mode(MouseMode::Flap);
-                }
+                    if egui::Button::new(image_0)
+                        .selected(self.data.ui.mode == MouseMode::Face)
+                        .ui(ui)
+                        .clicked()
+                    {
+                        self.set_mouse_mode(MouseMode::Face);
+                    }
+                    if egui::Button::new(image_1)
+                        .selected(self.data.ui.mode == MouseMode::Edge)
+                        .ui(ui)
+                        .clicked()
+                    {
+                        self.set_mouse_mode(MouseMode::Edge);
+                    }
+                    if egui::Button::new(image_2)
+                        .selected(self.data.ui.mode == MouseMode::Flap)
+                        .ui(ui)
+                        .clicked()
+                    {
+                        self.set_mouse_mode(MouseMode::Flap);
+                    }
+                });
             });
-        });
+        }
 
         // The status bar
         let status_text = match self.data.ui.mode {
@@ -4042,6 +3464,9 @@ impl eframe::App for GlobalContext {
 
         self.build_about_egui(ui);
         self.build_config_dialog_egui(ui);
+        self.build_modal_error_message_egui(ui);
+        self.build_modal_file_dialog_egui(ui);
+        self.build_modal_file_action_egui(ui);
         self.build_confirm_message_egui(ui, &mut menu_action);
 
         if let Some(menu_action) = menu_action {
@@ -4328,7 +3753,72 @@ impl GlobalContext {
                     ui.separator();
 
                     ui.menu_button(tr!("Pieces"), |ui| {
-                        //TODO
+                        let selection = self.data.has_selected_islands();
+                        ui.add_enabled_ui(selection, |ui| {
+                            if egui::Button::new(tr!("Rename to previous label"))
+                                .shortcut_text(ui.format_shortcut(&SHORTCUT_ISLAND_LABEL_UP))
+                                .ui(ui)
+                                .clicked()
+                            {
+                                menu_action =
+                                    Some(MenuAction::MoveLabels(MoveInOrderDirection::Backward));
+                            }
+                            if egui::Button::new(tr!("Rename to next label"))
+                                .shortcut_text(ui.format_shortcut(&SHORTCUT_ISLAND_LABEL_DOWN))
+                                .ui(ui)
+                                .clicked()
+                            {
+                                menu_action =
+                                    Some(MenuAction::MoveLabels(MoveInOrderDirection::Forward));
+                            }
+                            if egui::Button::new(tr!("Rename to first label"))
+                                .shortcut_text(ui.format_shortcut(&SHORTCUT_ISLAND_LABEL_TOP))
+                                .ui(ui)
+                                .clicked()
+                            {
+                                menu_action =
+                                    Some(MenuAction::MoveLabels(MoveInOrderDirection::Start));
+                            }
+                            if egui::Button::new(tr!("Rename to last label"))
+                                .shortcut_text(ui.format_shortcut(&SHORTCUT_ISLAND_LABEL_BOTTOM))
+                                .ui(ui)
+                                .clicked()
+                            {
+                                menu_action =
+                                    Some(MenuAction::MoveLabels(MoveInOrderDirection::End));
+                            }
+                        });
+
+                        ui.separator();
+
+                        if egui::Button::new(tr!("Repack pieces"))
+                            .shortcut_text(ui.format_shortcut(&SHORTCUT_REPACK))
+                            .ui(ui)
+                            .clicked()
+                        {
+                            menu_action = Some(MenuAction::RepackIslands {
+                                alphabetically: false,
+                            });
+                        }
+                        if egui::Button::new(tr!("Repack pieces alphabetically"))
+                            .ui(ui)
+                            .clicked()
+                        {
+                            menu_action = Some(MenuAction::RepackIslands {
+                                alphabetically: true,
+                            });
+                        }
+
+                        ui.separator();
+
+                        ui.add_enabled_ui(selection, |ui| {
+                            if egui::Button::new(tr!("Relabel from selection"))
+                                .ui(ui)
+                                .clicked()
+                            {
+                                menu_action = Some(MenuAction::ReorderLabels);
+                            }
+                        });
                     });
                 }
             });
@@ -4509,6 +3999,26 @@ impl GlobalContext {
                 if i.consume_shortcut(&SHORTCUT_TOGGLE_TEXTS) {
                     menu_action = Some(MenuAction::ToggleViewSetting(ViewSetting::ShowTexts));
                 }
+                // open
+                if i.consume_shortcut(&SHORTCUT_OPEN) {
+                    menu_action = Some(MenuAction::Open(self.check_modified()));
+                }
+                // save as ...
+                if i.consume_shortcut(&SHORTCUT_SAVE_AS) {
+                    menu_action = Some(MenuAction::SaveAs);
+                }
+                // save
+                if i.consume_shortcut(&SHORTCUT_SAVE) {
+                    menu_action = Some(MenuAction::Save);
+                }
+                // update with new model
+                if i.consume_shortcut(&SHORTCUT_UPDATE_MODEL) {
+                    menu_action = Some(MenuAction::UpdateModel(self.check_modified()));
+                }
+                //generate paper printable
+                if i.consume_shortcut(&SHORTCUT_PRINTABLE) {
+                    menu_action = Some(MenuAction::GeneratePrintable);
+                }
                 // show/hide document properties
                 if i.consume_shortcut(&SHORTCUT_OK) {
                     menu_action = Some(MenuAction::ToggleDocProperties {
@@ -4605,6 +4115,7 @@ impl GlobalContext {
             }
             (modifiers_egui(i), zoom)
         });
+
         if self.scene_ui_status.action != Canvas3dAction::None {
             'zoom: {
                 let dz = match zoom {
@@ -4702,6 +4213,7 @@ impl GlobalContext {
             }
             (modifiers_egui(i), zoom)
         });
+
         if self.paper_ui_status.action != Canvas3dAction::None {
             'zoom: {
                 let dz = match zoom {
@@ -4891,7 +4403,7 @@ impl GlobalContext {
                                     let idle_tx = self.idle_tx.clone();
                                     move || {
                                         let version = check_version();
-                                        let _ = idle_tx.send(Box::new(|this| this.new_version_result(version)));
+                                        let _ = idle_tx.send(Box::new(|_, this| this.new_version_result(version)));
                                         ctx.request_repaint();
                                     }
                                 });
@@ -4936,6 +4448,7 @@ impl GlobalContext {
                 });
             });
     }
+
     fn build_config_dialog_egui(&mut self, ui: &mut egui::Ui) {
         let Some(config) = &mut self.config_opened else {
             return;
@@ -4996,6 +4509,127 @@ impl GlobalContext {
         if !opened {
             self.config_opened = None;
         }
+    }
+
+    fn build_modal_error_message_egui(&mut self, ui: &egui::Ui) {
+        if let Some(error_message) = self.error_message.take() {
+            let reply = do_modal_dialog_egui(
+                ui,
+                &tr!("Error"),
+                "error",
+                &error_message,
+                None,
+                Some(&tr!("OK")),
+            );
+            if !matches!(reply, ModalResult::Closed(_)) {
+                self.error_message = Some(error_message);
+            }
+        }
+    }
+
+    fn build_modal_file_dialog_egui(&mut self, ui: &mut egui::Ui) {
+        let Some(file_dialog) = &mut self.file_dialog_egui else {
+            return;
+        };
+
+        let picked = file_dialog
+            .chooser
+            .selected_entry()
+            .and_then(|d| if d.is_dir() { None } else { Some(d.as_path()) });
+        if picked != file_dialog.preview_file.as_deref() {
+            file_dialog.preview_file = picked.map(|b| b.to_owned());
+            // Cancel the previous load, if any
+            file_dialog.thumbnail_cancellation_guard = None;
+            if let Some(preview_file) = &file_dialog.preview_file {
+                let ct = CancellationToken::default();
+                file_dialog.thumbnail_cancellation_guard = Some(CancellationGuard(ct.clone()));
+
+                std::thread::spawn({
+                    let preview_file = preview_file.clone();
+                    let ctx = egui::Context::clone(ui);
+                    let idle_tx = self.idle_tx.clone();
+                    move || {
+                        let image = load_thumbnail(&preview_file, &ct).ok();
+                        let _ = idle_tx.send(Box::new(move |ctx, this| {
+                            if this.thumbnail_loaded_egui(ctx, preview_file, ct, image) {
+                                ctx.request_repaint();
+                            }
+                        }));
+                        ctx.request_repaint();
+                    }
+                });
+            }
+        }
+
+        let show_read_only = file_dialog.action == FileAction::OpenCraft;
+        let show_thumbnail = file_dialog.tex.is_some();
+
+        // Do we need the right panel?
+        if !show_read_only && !show_thumbnail {
+            file_dialog.chooser.update(ui);
+        } else {
+            file_dialog
+                .chooser
+                .update_with_right_panel_ui(ui, &mut |ui, fd| {
+                    if show_read_only {
+                        egui::Panel::bottom("status").show(ui, |ui| {
+                            ui.checkbox(&mut file_dialog.read_only, tr!("Read only"));
+                        });
+                    }
+
+                    if let Some((handle, _tex_sz)) = &file_dialog.tex {
+                        egui::CentralPanel::no_frame().show(ui, |ui| {
+                            let ui_rect = ui.available_rect_before_wrap();
+                            ui.place(
+                                ui_rect,
+                                egui::Image::new(handle).fit_to_exact_size(ui_rect.size()),
+                            );
+                        });
+                    }
+                });
+        }
+
+        if let Some(path) = file_dialog.chooser.take_picked() {
+            let action = if file_dialog.action == FileAction::OpenCraft && file_dialog.read_only {
+                FileAction::OpenCraftReadOnly
+            } else {
+                file_dialog.action
+            };
+            //TODO confirm
+            //TODO fd.chooser.active_filter()));
+            self.file_operation = Some(FileOperation::new_with_file_format(action, path, None));
+        }
+    }
+
+    fn build_modal_file_action_egui(&mut self, ui: &mut egui::Ui) {
+        let Some(file_operation) = self.file_operation.take() else {
+            return;
+        };
+
+        let modal_res = do_modal_dialog_egui(
+            ui,
+            &file_operation.action.title(),
+            "wait",
+            &tr!("Please, wait..."),
+            None,
+            None,
+        );
+
+        if matches!(modal_res, ModalResult::Idle) {
+            let res = self.run_file_action(None, &file_operation);
+            match res {
+                Ok(()) => {}
+                Err(e) => {
+                    self.error_message = Some(format!("{e:?}"));
+                }
+            }
+            ui.request_discard("file_operation");
+
+            // consume the file_operation
+            return;
+        }
+
+        self.file_operation = Some(file_operation);
     }
 }
 
@@ -5151,7 +4785,13 @@ fn button_with_check<'a, const N: usize>(
     atom_response.response
 }
 
-// Returns `Some(true)` if "OK", `Some(false)`, if "Cancel" or not opened, `None` if opened.
+#[derive(Debug, Copy, Clone)]
+enum ModalResult {
+    FadeIn,
+    Idle,
+    Closed(bool),
+}
+
 fn do_modal_dialog_egui(
     ui: &egui::Ui,
     title: &str,
@@ -5159,17 +4799,20 @@ fn do_modal_dialog_egui(
     message: &str,
     cancel: Option<&str>,
     ok: Option<&str>,
-) -> Option<bool> {
-    let mut res = None;
-    let width_id = ui.make_persistent_id(id);
-    let mut width = 0.0_f32;
-    let mem_width = ui.data(|d| d.get_temp(width_id)).unwrap_or(0.0_f32);
+) -> ModalResult {
+    let mut res = ModalResult::FadeIn;
+    let btn_width_id = ui.make_persistent_id(id);
+    let mut btn_width = 100.0_f32;
+    let mem_btn_width = ui.data(|d| d.get_temp(btn_width_id)).unwrap_or(0.0_f32);
 
-    let modal = egui::Modal::new(egui::Id::unique(id))
+    let modal_id = egui::Id::unique(id);
+    let modal = egui::Modal::new(modal_id)
         .frame(egui::Frame::popup(ui.style()).inner_margin(0.0))
         .show(ui, |ui| {
             ui.set_width(350.0);
-
+            if ui.opacity() == 1.0 {
+                res = ModalResult::Idle;
+            }
             egui::Frame::NONE
                 .fill(ui.visuals().faint_bg_color)
                 .inner_margin(egui::Margin::symmetric(8, 6))
@@ -5186,33 +4829,34 @@ fn do_modal_dialog_egui(
                     ui.horizontal(|ui| {
                         if let Some(cancel) = cancel {
                             let rb = egui::Button::new(cancel)
-                                .min_size(egui::Vec2::new(mem_width, 0.0))
+                                .min_size(egui::Vec2::new(mem_btn_width, 0.0))
                                 .ui(ui);
-                            width = width.max(rb.rect.width());
+                            btn_width = btn_width.max(rb.rect.width());
                             if rb.clicked() {
-                                res = Some(false);
+                                res = ModalResult::Closed(false);
                             }
                         }
                         if let Some(ok) = ok {
                             let rb = egui::Button::new(ok)
-                                .min_size(egui::Vec2::new(mem_width, 0.0))
+                                .min_size(egui::Vec2::new(mem_btn_width, 0.0))
                                 .ui(ui);
-                            width = width.max(rb.rect.width());
+                            btn_width = btn_width.max(rb.rect.width());
                             if rb.clicked() || ui.input_mut(|i| i.consume_shortcut(&SHORTCUT_OK)) {
-                                res = Some(true);
+                                res = ModalResult::Closed(true);
                             }
                         }
                     });
                 });
         });
 
-    if modal.should_close() {
-        res = Some(cancel.is_none());
+    // Don't allow the backdrop to close the modal
+    if !modal.backdrop_response.clicked() && modal.should_close() {
+        res = ModalResult::Closed(cancel.is_none());
     }
-    if res.is_some() {
-        ui.data_mut(|d| d.remove_temp::<f32>(width_id));
+    if matches!(res, ModalResult::Closed(_)) {
+        ui.data_mut(|d| d.remove_temp::<f32>(btn_width_id));
     } else {
-        ui.data_mut(|d| d.insert_temp(width_id, width));
+        ui.data_mut(|d| d.insert_temp(btn_width_id, btn_width));
     }
     res
 }

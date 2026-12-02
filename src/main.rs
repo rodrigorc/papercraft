@@ -868,7 +868,6 @@ impl GlobalContext {
                             self.options_applied = Some((Box::new(apply_options), true));
                         }
                     } else {
-                        self.build_read_only_options_inner_dialog(ui, &options);
                         self.options_opened = Some(options);
                     }
                 } else {
@@ -880,32 +879,6 @@ impl GlobalContext {
         if !options_opened {
             self.options_opened = None;
         }
-    }
-
-    fn build_read_only_options_inner_dialog(&self, ui: &Ui, options: &PaperOptions) {
-        let n_pieces = self.data.papercraft().num_islands();
-        let n_flaps = self
-            .data
-            .papercraft()
-            .model()
-            .edges()
-            .filter(|(e, _)| {
-                matches!(
-                    self.data.papercraft().edge_status(*e),
-                    paper::EdgeStatus::Cut(_)
-                )
-            })
-            .count();
-        let bbox = self.data.papercraft().model().bounding_box();
-        let model_size = (bbox.1 - bbox.0) * options.scale;
-        let Vector3 { x, y, z } = model_size;
-        let size = format!("{x:.0} × {y:.0} × {z:.0}");
-        ui.text(&tr!(
-            "Number of pieces: {0}\nNumber of flaps: {1}\nReal size (mm): {2}",
-            n_pieces,
-            n_flaps,
-            size
-        ));
     }
 
     fn build_full_options_inner_dialog(
@@ -1081,58 +1054,6 @@ impl GlobalContext {
                             options.flap_angle = options.flap_angle.clamp(0.0, 180.0);
                         });
                         ui.tree_node_config(lbl_id(tr!("Folds"), "folds")).with(|| {
-                            static FOLD_STYLES: &[FoldStyle] = &[
-                                FoldStyle::Full,
-                                FoldStyle::FullAndOut,
-                                FoldStyle::Out,
-                                FoldStyle::In,
-                                FoldStyle::InAndOut,
-                                FoldStyle::None,
-                            ];
-                            fn fmt_fold_style(s: FoldStyle) -> String {
-                                match s {
-                                    FoldStyle::Full => tr!("FoldStyle" => "Full line"),
-                                    FoldStyle::FullAndOut => {
-                                        tr!("FoldStyle" => "Full & out segment")
-                                    }
-                                    FoldStyle::Out => tr!("FoldStyle" => "Out segment"),
-                                    FoldStyle::In => tr!("FoldStyle" => "In segment"),
-                                    FoldStyle::InAndOut => tr!("FoldStyle" => "Out & in segment"),
-                                    FoldStyle::None => tr!("FoldStyle" => "None"),
-                                }
-                            }
-
-                            ui.align_text_to_frame_padding();
-                            ui.text(&tr!("Style"));
-                            ui.same_line();
-                            ui.set_next_item_width(font_sz * 8.0);
-                            ui.combo(
-                                lbl_id("", "style"),
-                                FOLD_STYLES.iter().copied(),
-                                fmt_fold_style,
-                                &mut options.fold_style,
-                            );
-
-                            ui.same_line_ex(imgui::SameLine::OffsetFromStart(
-                                font_sz * (12.0 + 1.5),
-                            ));
-                            ui.set_next_item_width(font_sz * 5.5);
-                            ui.with_disabled(
-                                matches!(options.fold_style, FoldStyle::None | FoldStyle::Full),
-                                || {
-                                    build_length(
-                                        ui,
-                                        &mut options.fold_line_len,
-                                        &tr!("Length"),
-                                        &tr!("mm"),
-                                        0.0,
-                                        font_sz * 3.0,
-                                        "length",
-                                    );
-                                    options.fold_line_len = options.fold_line_len.max(0.0);
-                                },
-                            );
-                            ui.set_next_item_width(font_sz * 5.5);
                             ui.with_disabled(matches!(options.fold_style, FoldStyle::None), || {
                                 // These don't use LineConfig in Options for historic reasons.
                                 let mut fold_line = LineConfig {
@@ -1197,46 +1118,6 @@ impl GlobalContext {
                             );
                             options.hidden_line_angle = options.hidden_line_angle.clamp(0.0, 180.0);
                         });
-                        ui.tree_node_config(lbl_id(tr!("Cuts"), "cuts")).with(|| {
-                            {
-                                let mut cut_line = LineConfig {
-                                    thick: options.cut_line_width,
-                                    color: options.cut_line_color.0,
-                                };
-                                build_line_config(
-                                    ui,
-                                    &mut cut_line,
-                                    &tr!("Rims"),
-                                    &tr!("mm"),
-                                    font_sz * 4.0,
-                                    font_sz * 3.0,
-                                    "rim_color",
-                                );
-                                options.cut_line_width = cut_line.thick.max(0.0);
-                                options.cut_line_color.0 = cut_line.color;
-                            }
-                            {
-                                let mut tab_line = LineConfig {
-                                    thick: options.tab_line_width,
-                                    color: options.tab_line_color.0,
-                                };
-                                build_line_config(
-                                    ui,
-                                    &mut tab_line,
-                                    &tr!("Tabs"),
-                                    &tr!("mm"),
-                                    font_sz * 4.0,
-                                    font_sz * 3.0,
-                                    "tab_color",
-                                );
-                                options.tab_line_width = tab_line.thick.max(0.0);
-                                options.tab_line_color.0 = tab_line.color;
-                            }
-                        });
-                        ui.tree_node_config(lbl_id(tr!("Information"), "info"))
-                            .with(|| {
-                                self.build_read_only_options_inner_dialog(ui, &options);
-                            });
                     });
                 ui.tree_node_config(lbl_id(tr!("Layout"), "layout"))
                     .flags(imgui::TreeNodeFlags::Framed)
@@ -2213,7 +2094,20 @@ impl GlobalContext {
                 // TODO
             }
             MenuAction::ToggleDocProperties { ignore_changes } => {
-                // TODO
+                match &self.options_opened {
+                    // Open properties
+                    None => {
+                        self.options_opened = Some(self.data.papercraft().options().clone());
+                    }
+                    // Selecting the menu discards the changes, as if Cancel is pressed.
+                    // The hotkey closes the options only if nothing was changed, else you
+                    // should press Ok or Cancel.
+                    Some(op) if ignore_changes || op == self.data.papercraft().options() => {
+                        self.options_opened = None;
+                    }
+                    // keep as is
+                    _ => {}
+                }
             }
             MenuAction::Quit(confirm) => {
                 // This is handled elsewhere
@@ -3370,77 +3264,11 @@ impl eframe::App for GlobalContext {
             .show(ui, |ui| self.build_menu_and_shortcuts_egui(ui))
             .inner;
 
-        if self.modifiable() {
-            // The toolbar
-            // Each image is 48x48
-            const W: f32 = 48.0 / 128.0;
-            const H: f32 = 48.0 / 128.0;
-            let size = egui::Vec2::new(48.0, 48.0);
-            egui::Panel::top("toolbar").show(ui, |ui| {
-                let image_0 = egui::Image::new(&self.icons_tex)
-                    .uv(egui::Rect {
-                        min: egui::Pos2::new(0.0, 0.0),
-                        max: egui::Pos2::new(W, H),
-                    })
-                    .atom_size(size);
-                let image_1 = egui::Image::new(&self.icons_tex)
-                    .uv(egui::Rect {
-                        min: egui::Pos2::new(W, 0.0),
-                        max: egui::Pos2::new(2.0 * W, H),
-                    })
-                    .atom_size(size);
-                let image_2 = egui::Image::new(&self.icons_tex)
-                    .uv(egui::Rect {
-                        min: egui::Pos2::new(0.0, H),
-                        max: egui::Pos2::new(W, 2.0 * H),
-                    })
-                    .atom_size(size);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().button_padding = egui::Vec2::new(2.0, 2.0);
+        self.build_toolbar_egui(ui);
 
-                    if egui::Button::new(image_0)
-                        .selected(self.data.ui.mode == MouseMode::Face)
-                        .ui(ui)
-                        .clicked()
-                    {
-                        self.set_mouse_mode(MouseMode::Face);
-                    }
-                    if egui::Button::new(image_1)
-                        .selected(self.data.ui.mode == MouseMode::Edge)
-                        .ui(ui)
-                        .clicked()
-                    {
-                        self.set_mouse_mode(MouseMode::Edge);
-                    }
-                    if egui::Button::new(image_2)
-                        .selected(self.data.ui.mode == MouseMode::Flap)
-                        .ui(ui)
-                        .clicked()
-                    {
-                        self.set_mouse_mode(MouseMode::Flap);
-                    }
-                });
-            });
-        }
+        self.build_statusbar_egui(ui);
 
-        // The status bar
-        let status_text = match self.data.ui.mode {
-            MouseMode::Face => tr!(
-                "Face mode. Click to select a piece. Drag on paper to move it. Shift-drag on paper to rotate it."
-            ),
-            MouseMode::Edge => tr!(
-                "Edge mode. Click on an edge to split/join pieces. Shift-click to join a full strip of quads. Alt-click to auto-join pieces."
-            ),
-            MouseMode::Flap => tr!(
-                "Flap mode. Click on an edge to swap the side of a flap. Shift-click to hide a flap."
-            ),
-            MouseMode::ReadOnly => tr!(
-                "View mode. Click to highlight a piece. Move the mouse over an edge to highlight the matching pair."
-            ),
-        };
-        egui::Panel::bottom("status")
-            .show(ui, |ui| egui::Label::new(status_text).truncate().ui(ui));
-
+        // The main area
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let width = ui.available_width();
 
@@ -3464,6 +3292,7 @@ impl eframe::App for GlobalContext {
 
         self.build_about_egui(ui);
         self.build_config_dialog_egui(ui);
+        self.build_options_dialog_egui(ui);
         self.build_modal_error_message_egui(ui);
         self.build_modal_file_dialog_egui(ui);
         self.build_modal_file_action_egui(ui);
@@ -3694,10 +3523,13 @@ impl GlobalContext {
                     }
                     ui.separator();
                 }
-                if egui::Button::new(tr!("Document properties"))
-                    .shortcut_text(ui.format_shortcut(&SHORTCUT_OK))
-                    .ui(ui)
-                    .clicked()
+                if button_with_check(
+                    ui,
+                    self.options_opened.is_some(),
+                    tr!("Document properties"),
+                    [&SHORTCUT_OK],
+                )
+                .clicked()
                 {
                     menu_action = Some(MenuAction::ToggleDocProperties {
                         ignore_changes: true,
@@ -4371,6 +4203,83 @@ impl GlobalContext {
         }
     }
 
+    fn build_toolbar_egui(&mut self, ui: &mut egui::Ui) {
+        // The toolbar
+        if !self.modifiable() {
+            return;
+        }
+
+        // Each image is 48x48
+        const W: f32 = 48.0 / 128.0;
+        const H: f32 = 48.0 / 128.0;
+        let size = egui::Vec2::new(48.0, 48.0);
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            let image_0 = egui::Image::new(&self.icons_tex)
+                .uv(egui::Rect {
+                    min: egui::Pos2::new(0.0, 0.0),
+                    max: egui::Pos2::new(W, H),
+                })
+                .atom_size(size);
+            let image_1 = egui::Image::new(&self.icons_tex)
+                .uv(egui::Rect {
+                    min: egui::Pos2::new(W, 0.0),
+                    max: egui::Pos2::new(2.0 * W, H),
+                })
+                .atom_size(size);
+            let image_2 = egui::Image::new(&self.icons_tex)
+                .uv(egui::Rect {
+                    min: egui::Pos2::new(0.0, H),
+                    max: egui::Pos2::new(W, 2.0 * H),
+                })
+                .atom_size(size);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().button_padding = egui::Vec2::new(2.0, 2.0);
+
+                if egui::Button::new(image_0)
+                    .selected(self.data.ui.mode == MouseMode::Face)
+                    .ui(ui)
+                    .clicked()
+                {
+                    self.set_mouse_mode(MouseMode::Face);
+                }
+                if egui::Button::new(image_1)
+                    .selected(self.data.ui.mode == MouseMode::Edge)
+                    .ui(ui)
+                    .clicked()
+                {
+                    self.set_mouse_mode(MouseMode::Edge);
+                }
+                if egui::Button::new(image_2)
+                    .selected(self.data.ui.mode == MouseMode::Flap)
+                    .ui(ui)
+                    .clicked()
+                {
+                    self.set_mouse_mode(MouseMode::Flap);
+                }
+            });
+        });
+    }
+
+    fn build_statusbar_egui(&mut self, ui: &mut egui::Ui) {
+        // The status bar
+        let status_text = match self.data.ui.mode {
+            MouseMode::Face => tr!(
+                "Face mode. Click to select a piece. Drag on paper to move it. Shift-drag on paper to rotate it."
+            ),
+            MouseMode::Edge => tr!(
+                "Edge mode. Click on an edge to split/join pieces. Shift-click to join a full strip of quads. Alt-click to auto-join pieces."
+            ),
+            MouseMode::Flap => tr!(
+                "Flap mode. Click on an edge to swap the side of a flap. Shift-click to hide a flap."
+            ),
+            MouseMode::ReadOnly => tr!(
+                "View mode. Click to highlight a piece. Move the mouse over an edge to highlight the matching pair."
+            ),
+        };
+        egui::Panel::bottom("status")
+            .show(ui, |ui| egui::Label::new(status_text).truncate().ui(ui));
+    }
+
     fn build_about_egui(&mut self, ui: &egui::Ui) {
         egui::Window::new(tr!("About..."))
             .id(ui.scope_id().with("about"))
@@ -4509,6 +4418,305 @@ impl GlobalContext {
         if !opened {
             self.config_opened = None;
         }
+    }
+
+    fn build_options_dialog_egui(&mut self, ui: &mut egui::Ui) {
+        let Some(mut options) = self.options_opened.take() else {
+            return;
+        };
+
+        let modifiable = self.modifiable();
+        let mut options_opened = true;
+        let mut res = OptionsResult::None;
+        egui::Window::new(tr!("Document properties"))
+            .id(ui.scope_id().with("options"))
+            .default_size(if modifiable {
+                [650.0, 400.0]
+            } else {
+                [300.0, 100.0]
+            })
+            .open(&mut options_opened)
+            .show(ui, |ui| {
+                if modifiable {
+                    res = self.build_full_options_inner_dialog_egui(ui, &mut options);
+                } else {
+                    self.build_read_only_options_inner_dialog_egui(ui, &options);
+                }
+            });
+
+        // If the window was closed with the X
+        if !options_opened {
+            res = OptionsResult::Cancel;
+        }
+
+        let mut apply_options = None;
+        self.options_opened = Some(options);
+
+        match res {
+            OptionsResult::None => (),
+            OptionsResult::Ok => apply_options = self.options_opened.take(),
+            OptionsResult::Cancel => self.options_opened = None,
+            OptionsResult::Apply => apply_options.clone_from(&self.options_opened),
+        }
+
+        if let Some(apply_options) = apply_options {
+            self.options_applied = Some((Box::new(apply_options), true));
+        }
+    }
+
+    fn build_read_only_options_inner_dialog_egui(
+        &mut self,
+        ui: &mut egui::Ui,
+        options: &PaperOptions,
+    ) {
+        let n_pieces = self.data.papercraft().num_islands();
+        let n_flaps = self
+            .data
+            .papercraft()
+            .model()
+            .edges()
+            .filter(|(e, _)| {
+                matches!(
+                    self.data.papercraft().edge_status(*e),
+                    paper::EdgeStatus::Cut(_)
+                )
+            })
+            .count();
+        let bbox = self.data.papercraft().model().bounding_box();
+        let model_size = (bbox.1 - bbox.0) * options.scale;
+        let Vector3 { x, y, z } = model_size;
+        let size = format!("{x:.0} × {y:.0} × {z:.0}");
+        ui.label(&tr!(
+            "Number of pieces: {0}\nNumber of flaps: {1}\nReal size (mm): {2}",
+            n_pieces,
+            n_flaps,
+            size
+        ));
+    }
+
+    fn build_full_options_inner_dialog_egui(
+        &mut self,
+        ui: &mut egui::Ui,
+        options: &mut PaperOptions,
+    ) -> OptionsResult {
+        let mut res = OptionsResult::None;
+
+        egui::Panel::bottom("buttons").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button(tr!("OK")).clicked() {
+                    res = OptionsResult::Ok;
+                }
+                if ui.button(tr!("Cancel")).clicked() {
+                    res = OptionsResult::Cancel;
+                }
+                if ui.button(tr!("Apply")).clicked() {
+                    res = OptionsResult::Apply;
+                }
+            });
+        });
+
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .show(ui, |ui| {
+                    collapsing_header(ui, "model", true, tr!("Model"), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(tr!("Scale"));
+                            ui.add(egui::DragValue::new(&mut options.scale).speed(0.1).range(0.00001..=10000.0));
+
+                            let bbox = self.data.papercraft().model().bounding_box();
+                            let unscaled_size = bbox.1 - bbox.0;
+                            let Vector3 {
+                                x: mut size_x,
+                                y: mut size_y,
+                                z: mut size_z,
+                            } = unscaled_size * options.scale;
+
+                            let fmt_int = || egui::ValueFormat::default().max_decimals(0);
+
+                            ui.label(tr!("Real size (mm)"));
+
+                            ui.add_enabled_ui(unscaled_size.x > 0.0, |ui| {
+                                if ui.add(egui::DragValue::new(&mut size_x).format(fmt_int()).speed(1.0).range(1.0..=50000.0)).changed() {
+                                    if size_x > 0.0 {
+                                        options.scale = size_x / unscaled_size.x;
+                                    }
+                                }
+                            });
+                            ui.label("×");
+                            ui.add_enabled_ui(unscaled_size.y > 0.0, |ui| {
+                                if ui.add(egui::DragValue::new(&mut size_y).format(fmt_int()).speed(1.0).range(1.0..=50000.0)).changed() {
+                                    if size_y > 0.0 {
+                                        options.scale = size_y / unscaled_size.y;
+                                    }
+                                }
+                            });
+                            ui.label("×");
+                            ui.add_enabled_ui(unscaled_size.z > 0.0, |ui| {
+                                if ui.add(egui::DragValue::new(&mut size_z).format(fmt_int()).speed(1.0).range(1.0..=50000.0)).changed() {
+                                    if size_z > 0.0 {
+                                        options.scale = size_z / unscaled_size.z;
+                                    }
+                                }
+                            });
+
+                            // Fix the scale to a sane value
+                            options.scale = options.scale.max(0.0);
+
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.add_enabled_ui(self.data.papercraft().model().has_textures(), |ui| {
+                                ui.checkbox(&mut options.texture, tr!("Textured"));
+                                ui.checkbox(&mut options.tex_filter, tr!("Texture filter"));
+                            });
+                        });
+
+                        collapsing_header(ui, "flaps", false, tr!("Flaps"), |ui| {
+                            ui.label("Content");
+                        });
+                        collapsing_header(ui, "folds", false, tr!("Folds"), |ui| {
+                            ui.horizontal(|ui| {
+                                static FOLD_STYLES: &[FoldStyle] = &[
+                                    FoldStyle::Full,
+                                    FoldStyle::FullAndOut,
+                                    FoldStyle::Out,
+                                    FoldStyle::In,
+                                    FoldStyle::InAndOut,
+                                    FoldStyle::None,
+                                ];
+                                fn fmt_fold_style(s: FoldStyle) -> String {
+                                    match s {
+                                        FoldStyle::Full => tr!("FoldStyle" => "Full line"),
+                                        FoldStyle::FullAndOut => {
+                                            tr!("FoldStyle" => "Full & out segment")
+                                        }
+                                        FoldStyle::Out => tr!("FoldStyle" => "Out segment"),
+                                        FoldStyle::In => tr!("FoldStyle" => "In segment"),
+                                        FoldStyle::InAndOut => tr!("FoldStyle" => "Out & in segment"),
+                                        FoldStyle::None => tr!("FoldStyle" => "None"),
+                                    }
+                                }
+                                ui.label(tr!("Style"));
+                                egui::ComboBox::from_id_salt(egui::IdSalt::new("style"))
+                                    .selected_text(fmt_fold_style(options.fold_style))
+                                    .show_ui(ui, |ui| {
+                                        for o in FOLD_STYLES {
+                                            if ui.selectable_label(options.fold_style == *o, fmt_fold_style(*o)).clicked() {
+                                                options.fold_style = *o;
+                                            }
+                                        }
+                                    });
+
+                                ui.add_enabled_ui(
+                                    !matches!(options.fold_style, FoldStyle::None | FoldStyle::Full),
+                                    |ui| {
+                                        ui.label(tr!("Length"));
+                                        ui.add(egui::DragValue::new(&mut options.fold_line_len).speed(0.1).range(0.0..=25.0));
+                                        ui.label(tr!("mm"));
+                                    });
+                            });
+
+                            ui.add_enabled_ui(
+                                !matches!(options.fold_style, FoldStyle::None),
+                                |ui| {
+                                    // These don't use LineConfig in Options for historic reasons.
+                                    let mut fold_line = LineConfig {
+                                        thick: options.fold_line_width,
+                                        color: options.fold_line_color.0,
+                                    };
+                                    build_line_config_egui(
+                                        ui,
+                                        &mut fold_line,
+                                        tr!("Line"),
+                                        tr!("mm"),
+                                    );
+                                    options.fold_line_width = fold_line.thick.max(0.0);
+                                    options.fold_line_color.0 = fold_line.color;
+
+                                    ui.horizontal(|ui| {
+                                        // This is for both editors
+                                        ui.spacing_mut().text_edit_width = 150.0;
+
+                                        ui.label(tr!("Patterns:"));
+                                        ui.label("(?)")
+                                            .on_hover_text(tr!("Patterns are written as a list of numbers, each a length in millimeters (with 0.1 mm precision) representing the lengths of \"dash-space-dash-space\"."));
+                                        ui.label(tr!("Mountains"));
+                                        edit_with_memo(ui, "mountain",
+                                            &mut options.fold_pattern_mountain,
+                                            |x| x.to_string(),
+                                            |x, text| {
+                                                if let Ok(dash) = text.parse() {
+                                                    *x = dash;
+                                                }
+                                            },
+                                        );
+                                        ui.label(tr!("Valleys"));
+                                        edit_with_memo(ui, "valley",
+                                            &mut options.fold_pattern_valley,
+                                            |x| x.to_string(),
+                                            |x, text| {
+                                                if let Ok(dash) = text.parse() {
+                                                    *x = dash;
+                                                }
+                                            },
+                                        );
+                                    });
+
+                                    ui.horizontal(|ui| {
+                                        ui.label(tr!("Hidden fold angle"));
+                                        ui.add(egui::DragValue::new(&mut options.hidden_line_angle).speed(0.1).range(0.0..=180.0));
+                                        ui.label(tr!("deg"));
+                                    });
+                                });
+                        });
+                        collapsing_header(ui, "cuts", false, tr!("Cuts"), |ui| {
+                            {
+                                let mut cut_line = LineConfig {
+                                    thick: options.cut_line_width,
+                                    color: options.cut_line_color.0,
+                                };
+                                build_line_config_egui(
+                                    ui,
+                                    &mut cut_line,
+                                    tr!("Rims"),
+                                    tr!("mm"),
+                                );
+                                options.cut_line_width = cut_line.thick.max(0.0);
+                                options.cut_line_color.0 = cut_line.color;
+                            }
+                            {
+                                let mut tab_line = LineConfig {
+                                    thick: options.tab_line_width,
+                                    color: options.tab_line_color.0,
+                                };
+                                build_line_config_egui(
+                                    ui,
+                                    &mut tab_line,
+                                    tr!("Tabs"),
+                                    tr!("mm"),
+                                );
+                                options.tab_line_width = tab_line.thick.max(0.0);
+                                options.tab_line_color.0 = tab_line.color;
+                            }
+                        });
+                        collapsing_header(ui, "info", false, tr!("Information"), |ui| {
+                            self.build_read_only_options_inner_dialog_egui(ui, &options);
+                        });
+                    });
+                    collapsing_header(ui, "layout", true, tr!("Layout"), |ui| {
+                        ui.label("Content");
+                    });
+                    collapsing_header(ui, "papersize", true, tr!("Paper size"), |ui| {
+                        ui.label("Content");
+                    });
+                    collapsing_header(ui, "ui", true, tr!("User interface"), |ui| {
+                        ui.label("Content");
+                    });
+                });
+        });
+
+        res
     }
 
     fn build_modal_error_message_egui(&mut self, ui: &egui::Ui) {
@@ -4786,6 +4994,14 @@ fn button_with_check<'a, const N: usize>(
 }
 
 #[derive(Debug, Copy, Clone)]
+enum OptionsResult {
+    None,
+    Ok,
+    Cancel,
+    Apply,
+}
+
+#[derive(Debug, Copy, Clone)]
 enum ModalResult {
     FadeIn,
     Idle,
@@ -4859,4 +5075,94 @@ fn do_modal_dialog_egui(
         ui.data_mut(|d| d.insert_temp(btn_width_id, btn_width));
     }
     res
+}
+
+fn collapsing_header<'a>(
+    ui: &mut egui::Ui,
+    id: &str,
+    frame: bool,
+    title: impl egui::IntoAtoms<'a>,
+    build_body: impl FnOnce(&mut egui::Ui),
+) {
+    let salt = egui::IdSalt::new(id);
+    let id = ui.scope_id().with_salt(salt);
+    let mut state =
+        egui::containers::collapsing_header::CollapsingState::load_with_default_open(ui, id, false);
+    let w = ui.available_width();
+    let icon_size = egui::Vec2::splat(ui.spacing().icon_width_inner);
+    let bres = egui::Button::new((
+        egui::Atom::custom(salt, icon_size),
+        title,
+        egui::Atom::grow(),
+    ))
+    .min_size(egui::vec2(w, 0.0))
+    .frame(frame)
+    .corner_radius(0.0)
+    .atom_ui(ui);
+
+    if bres.clicked() {
+        state.toggle(ui);
+    }
+
+    if let Some(icon_rect) = bres.rect(salt) {
+        let icon_res = bres.response.clone().with_new_rect(icon_rect);
+        egui::collapsing_header::paint_default_icon(ui, state.openness(ui), &icon_res);
+    }
+    state.show_body_indented(&bres, ui, build_body);
+}
+
+fn color_to_srgb(c: Color) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(
+        (c.r as f32 * 255.0).round().clamp(0.0, 255.0) as u8,
+        (c.g as f32 * 255.0).round().clamp(0.0, 255.0) as u8,
+        (c.b as f32 * 255.0).round().clamp(0.0, 255.0) as u8,
+        (c.a as f32 * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+fn color_from_srgb(c: egui::Color32) -> Color {
+    Color::new(
+        c.r() as f32 / 255.0,
+        c.g() as f32 / 255.0,
+        c.b() as f32 / 255.0,
+        c.a() as f32 / 255.0,
+    )
+}
+
+fn build_line_config_egui(ui: &mut egui::Ui, line: &mut LineConfig, label: String, units: String) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let mut c = color_to_srgb(line.color);
+        egui::color_picker::color_edit_button_srgba(
+            ui,
+            &mut c,
+            egui::color_picker::Alpha::OnlyBlend,
+        );
+        line.color = color_from_srgb(c);
+        ui.add(
+            egui::DragValue::new(&mut line.thick)
+                .speed(0.1)
+                .range(0.0..=25.0),
+        );
+        ui.label(units);
+    });
+}
+
+fn edit_with_memo<V>(
+    ui: &mut egui::Ui,
+    memo_id: impl egui::AsIdSalt,
+    value: &mut V,
+    format: impl FnOnce(&V) -> String,
+    parse: impl FnOnce(&mut V, &str),
+) {
+    let id = ui.make_persistent_id(memo_id);
+    let mut data: String = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| format(value));
+    let res = ui.text_edit_singleline(&mut data);
+    if res.changed() {
+        parse(value, &data);
+        ui.data_mut(|d| d.insert_temp(id, data));
+    }
+    if res.lost_focus() {
+        ui.data_mut(|d| d.remove_temp::<String>(id));
+    }
 }

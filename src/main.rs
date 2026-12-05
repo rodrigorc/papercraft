@@ -4573,7 +4573,49 @@ impl GlobalContext {
                         });
 
                         collapsing_header(ui, "flaps", false, tr!("Flaps"), |ui| {
-                            ui.label("Content");
+                            ui.horizontal(|ui| {
+                                static FLAP_STYLES: &[FlapStyle] = &[
+                                    FlapStyle::Textured,
+                                    FlapStyle::HalfTextured,
+                                    FlapStyle::White,
+                                    FlapStyle::None,
+                                ];
+                                fn fmt_flap_style(s: FlapStyle) -> String {
+                                    match s {
+                                        FlapStyle::Textured => tr!("FlapStyle" => "Textured"),
+                                        FlapStyle::HalfTextured => tr!("FlapStyle" => "Half textured"),
+                                        FlapStyle::White => tr!("FlapStyle" => "White"),
+                                        FlapStyle::None => tr!("FlapStyle" => "None"),
+                                    }
+                                }
+                                ui.label(tr!("Style"));
+                                egui::ComboBox::from_id_salt(egui::IdSalt::new("style"))
+                                    .selected_text(fmt_flap_style(options.flap_style))
+                                    .show_ui(ui, |ui| {
+                                        for o in FLAP_STYLES {
+                                            if ui.selectable_label(options.flap_style == *o, fmt_flap_style(*o)).clicked() {
+                                                options.flap_style = *o;
+                                            }
+                                        }
+                                    });
+
+                                ui.label(tr!("Shadow"));
+                                ui.add(egui::DragValue::new(&mut options.shadow_flap_alpha).speed(0.01).range(0.0..=1.0));
+
+                                ui.checkbox(&mut options.flap_double, tr!("Double flap"));
+
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.label(tr!("Width"));
+                                ui.add(egui::DragValue::new(&mut options.flap_width).speed(0.1).range(0.0..=1000.0));
+                                ui.label(tr!("mm"));
+
+                                ui.label(tr!("Angle"));
+                                ui.add(egui::DragValue::new(&mut options.flap_angle).speed(0.1).range(0.0..=180.0));
+                                ui.label(tr!("deg"));
+
+                            });
                         });
                         collapsing_header(ui, "folds", false, tr!("Folds"), |ui| {
                             ui.horizontal(|ui| {

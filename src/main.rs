@@ -4519,7 +4519,7 @@ impl GlobalContext {
             egui::ScrollArea::vertical()
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                 .show(ui, |ui| {
-                    collapsing_header(ui, "model", true, tr!("Model"), |ui| {
+                    collapsing_header(ui, "model", true, tr!("Model"), false, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(tr!("Scale"));
                             ui.add(egui::DragValue::new(&mut options.scale).speed(0.1).range(0.00001..=10000.0));
@@ -4572,7 +4572,7 @@ impl GlobalContext {
                             });
                         });
 
-                        collapsing_header(ui, "flaps", false, tr!("Flaps"), |ui| {
+                        collapsing_header(ui, "flaps", false, tr!("Flaps"), false, |ui| {
                             ui.horizontal(|ui| {
                                 static FLAP_STYLES: &[FlapStyle] = &[
                                     FlapStyle::Textured,
@@ -4617,7 +4617,7 @@ impl GlobalContext {
 
                             });
                         });
-                        collapsing_header(ui, "folds", false, tr!("Folds"), |ui| {
+                        collapsing_header(ui, "folds", false, tr!("Folds"), false, |ui| {
                             ui.horizontal(|ui| {
                                 static FOLD_STYLES: &[FoldStyle] = &[
                                     FoldStyle::Full,
@@ -4712,7 +4712,7 @@ impl GlobalContext {
                                     });
                                 });
                         });
-                        collapsing_header(ui, "cuts", false, tr!("Cuts"), |ui| {
+                        collapsing_header(ui, "cuts", false, tr!("Cuts"), false, |ui| {
                             {
                                 let mut cut_line = LineConfig {
                                     thick: options.cut_line_width,
@@ -4742,18 +4742,221 @@ impl GlobalContext {
                                 options.tab_line_color.0 = tab_line.color;
                             }
                         });
-                        collapsing_header(ui, "info", false, tr!("Information"), |ui| {
+                        collapsing_header(ui, "info", false, tr!("Information"), false, |ui| {
                             self.build_read_only_options_inner_dialog_egui(ui, &options);
                         });
                     });
-                    collapsing_header(ui, "layout", true, tr!("Layout"), |ui| {
-                        ui.label("Content");
+                    collapsing_header(ui, "layout", true, tr!("Layout"), false, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(tr!("Pages"));
+                            ui.add(egui::DragValue::new(&mut options.pages).range(1..=10000));
+                            ui.scope(|ui| {
+                                ui.style_mut().spacing.item_spacing.x = 0.0;
+                                ui.style_mut().spacing.button_padding = egui::vec2(4.0, -5.0);
+                                if ui.button("-").clicked() {
+                                    if options.pages > 0 {
+                                        options.pages -= 1;
+                                    }
+                                }
+                                if ui.button("+").clicked() {
+                                    if options.pages < 10000 {
+                                        options.pages += 1;
+                                    }
+                                }
+
+                            });
+
+                            ui.label(tr!("Columns"));
+                            ui.add(egui::DragValue::new(&mut options.page_cols).range(1..=10000));
+                            ui.scope(|ui| {
+                                ui.style_mut().spacing.item_spacing.x = 0.0;
+                                ui.style_mut().spacing.button_padding = egui::vec2(4.0, -5.0);
+                                if ui.button("-").clicked() {
+                                    if options.page_cols > 0 {
+                                        options.page_cols -= 1;
+                                    }
+                                }
+                                if ui.button("+").clicked() {
+                                    if options.page_cols < 10000 {
+                                        options.page_cols += 1;
+                                    }
+                                }
+
+                            });
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                &mut options.show_self_promotion,
+                                tr!("Print Papercraft signature"),
+                            );
+                            ui.checkbox(
+                                &mut options.show_page_number,
+                                tr!("Print page number"),
+                            );
+                        });
+
+                        ui.horizontal(|ui| {
+                            static EDGE_ID_POSITIONS: &[EdgeIdPosition] = &[
+                                EdgeIdPosition::None,
+                                EdgeIdPosition::Outside,
+                                EdgeIdPosition::Inside,
+                            ];
+                            fn fmt_edge_id_position(s: EdgeIdPosition) -> String {
+                                match s {
+                                    EdgeIdPosition::None => tr!("EdgeIdPos" => "None"),
+                                    EdgeIdPosition::Outside => tr!("EdgeIdPos" => "Outside"),
+                                    EdgeIdPosition::Inside => tr!("EdgeIdPos" => "Inside"),
+                                }
+                            }
+                            ui.label(tr!("Edge id position"));
+                            egui::ComboBox::from_id_salt(egui::IdSalt::new("edge_id_pos"))
+                                .selected_text(fmt_edge_id_position(options.edge_id_position))
+                                .show_ui(ui, |ui| {
+                                    for o in EDGE_ID_POSITIONS {
+                                        if ui.selectable_label(options.edge_id_position == *o, fmt_edge_id_position(*o)).clicked() {
+                                            options.edge_id_position = *o;
+                                        }
+                                    }
+                                });
+                            ui.add_enabled_ui(options.edge_id_position != EdgeIdPosition::None, |ui| {
+                                ui.label(tr!("Edge id font size"));
+                                ui.add(egui::DragValue::new(&mut options.edge_id_font_size).speed(1.0).range(1.0..=72.0));
+                                ui.label(tr!("pt"));
+                            });
+                        });
+
+                        ui.checkbox(
+                            &mut options.island_name_only,
+                            tr!("Piece names only"),
+                        );
+
                     });
-                    collapsing_header(ui, "papersize", true, tr!("Paper size"), |ui| {
-                        ui.label("Content");
+                    collapsing_header(ui, "papersize", true, tr!("Paper size"), false, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(tr!("Width"));
+                            ui.add(egui::DragValue::new(&mut options.page_size.0).range(1.0..=10000.0));
+                            ui.label(tr!("mm"));
+
+                            ui.label(tr!("Height"));
+                            ui.add(egui::DragValue::new(&mut options.page_size.1).range(1.0..=10000.0));
+                            ui.label(tr!("mm"));
+
+                            ui.label(tr!("Resolution"));
+                            ui.add(egui::DragValue::new(&mut options.resolution).range(1..=5000));
+                            ui.label(tr!("dpi"));
+                        });
+
+                        struct PaperSize {
+                            name: &'static str,
+                            size: Vector2,
+                        }
+
+                        static PAPER_SIZES: &[PaperSize] = &[
+                            PaperSize {
+                                name: "A4",
+                                size: vec2(210.0, 297.0),
+                            },
+                            PaperSize {
+                                name: "A3",
+                                size: vec2(297.0, 420.0),
+                            },
+                            PaperSize {
+                                name: "Letter",
+                                size: vec2(215.9, 279.4),
+                            },
+                            PaperSize {
+                                name: "Legal",
+                                size: vec2(215.9, 355.6),
+                            },
+                        ];
+
+                        let portrait = options.page_size.1 >= options.page_size.0;
+                        let paper_size = vec2(options.page_size.0, options.page_size.1);
+                        let paper_size = PAPER_SIZES.iter().find(|s| {
+                            s.size == paper_size || s.size == vec2(paper_size.y, paper_size.x)
+                        });
+
+                        egui::ComboBox::from_id_salt(egui::IdSalt::new("style"))
+                            .selected_text(paper_size.map(|p| p.name).unwrap_or(""))
+                            .show_ui(ui, |ui| {
+                                for op in PAPER_SIZES {
+                                    if ui.selectable_label(paper_size.is_some_and(|p| std::ptr::eq(p, op)), op.name).clicked() {
+                                        options.page_size = (op.size.x, op.size.y);
+                                        if !portrait {
+                                            std::mem::swap(
+                                                &mut options.page_size.0,
+                                                &mut options.page_size.1,
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+
+                        ui.horizontal(|ui| {
+                            let mut new_portrait = portrait;
+                            if ui.radio(portrait, tr!("Portrait")).clicked() {
+                                new_portrait = true;
+                            }
+                            if ui.radio(!portrait, tr!("Landscape")).clicked() {
+                                new_portrait = false;
+                            }
+                            if portrait != new_portrait {
+                                std::mem::swap(&mut options.page_size.0, &mut options.page_size.1);
+                            }
+                        });
                     });
-                    collapsing_header(ui, "ui", true, tr!("User interface"), |ui| {
-                        ui.label("Content");
+                    collapsing_header(ui, "ui", true, tr!("User interface"), false, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_max_width(290.0);
+                                collapsing_header(ui, "3d", false, tr!("3D view"), true, |ui| {
+                                    build_color_egui(ui, &mut options.scene_bg_color.0, tr!("Background"), egui::color_picker::Alpha::Opaque);
+                                    build_line_config_egui(ui, &mut options.line3d_normal, tr!("Folds"), tr!("px"));
+                                    build_line_config_egui(ui, &mut options.line3d_rim, tr!("Rims"), tr!("px"));
+                                    build_line_config_egui(ui, &mut options.line3d_rim_tab, tr!("Rims with tab"), tr!("px"));
+                                    build_line_config_egui(ui, &mut options.line3d_cut, tr!("Cuts"), tr!("px"));
+                                });
+                            });
+                            ui.vertical(|ui| {
+                                ui.set_max_width(290.0);
+                                collapsing_header(ui, "paper", false, tr!("Paper view"), true, |ui| {
+                                    build_color_egui(ui, &mut options.paper_bg_color.0, tr!("Background"), egui::color_picker::Alpha::Opaque);
+                                    build_color_egui(ui, &mut options.paper_color.0, tr!("Paper"), egui::color_picker::Alpha::Opaque);
+                                    build_color_egui(ui, &mut options.paper_highlight_color.0, tr!("Highlight"), egui::color_picker::Alpha::OnlyBlend);
+                                    ui.label(tr!("Margins"));
+                                    ui.indent("margins", |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(tr!("top"));
+                                            ui.add(egui::DragValue::new(&mut options.margin.0).speed(0.1).range(0.0..=1000.0));
+                                            ui.label(tr!("mm"));
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label(tr!("left"));
+                                            ui.add(egui::DragValue::new(&mut options.margin.1).speed(0.1).range(0.0..=1000.0));
+                                            ui.label(tr!("mm"));
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label(tr!("right"));
+                                            ui.add(egui::DragValue::new(&mut options.margin.2).speed(0.1).range(0.0..=1000.0));
+                                            ui.label(tr!("mm"));
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label(tr!("bottom"));
+                                            ui.add(egui::DragValue::new(&mut options.margin.3).speed(0.1).range(0.0..=1000.0));
+                                            ui.label(tr!("mm"));
+                                        });
+                                    });
+                                });
+                            });
+                        });
+
+                        ui.horizontal_centered(|ui| {});
+                        ui.with_layout(egui::Layout::top_down(egui::Align::TOP).with_cross_align(egui::Align::Center), |ui| {
+                            if ui.button(tr!("Reset to UI defaults")).clicked() {
+                                options.set_ui_defaults();
+                            }
+                        });
                     });
                 });
         });
@@ -5124,12 +5327,16 @@ fn collapsing_header<'a>(
     id: &str,
     frame: bool,
     title: impl egui::IntoAtoms<'a>,
+    default_open: bool,
     build_body: impl FnOnce(&mut egui::Ui),
 ) {
     let salt = egui::IdSalt::new(id);
     let id = ui.scope_id().with_salt(salt);
-    let mut state =
-        egui::containers::collapsing_header::CollapsingState::load_with_default_open(ui, id, false);
+    let mut state = egui::containers::collapsing_header::CollapsingState::load_with_default_open(
+        ui,
+        id,
+        default_open,
+    );
     let w = ui.available_width();
     let icon_size = egui::Vec2::splat(ui.spacing().icon_width_inner);
     let bres = egui::Button::new((
@@ -5163,12 +5370,27 @@ fn color_to_srgb(c: Color) -> egui::Color32 {
 }
 
 fn color_from_srgb(c: egui::Color32) -> Color {
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
     Color::new(
-        c.r() as f32 / 255.0,
-        c.g() as f32 / 255.0,
-        c.b() as f32 / 255.0,
-        c.a() as f32 / 255.0,
+        r as f32 / 255.0,
+        g as f32 / 255.0,
+        b as f32 / 255.0,
+        a as f32 / 255.0,
     )
+}
+
+fn build_color_egui(
+    ui: &mut egui::Ui,
+    color: &mut Color,
+    label: String,
+    alpha: egui::color_picker::Alpha,
+) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let mut c = color_to_srgb(*color);
+        egui::color_picker::color_edit_button_srgba(ui, &mut c, alpha);
+        *color = color_from_srgb(c);
+    });
 }
 
 fn build_line_config_egui(ui: &mut egui::Ui, line: &mut LineConfig, label: String, units: String) {

@@ -33,15 +33,16 @@ type Ui = imgui::Ui<Box<GlobalContext>>;
 
 static MULTISAMPLES: &[i32] = &[16, 8, 4, 2];
 
-use easy_imgui_filechooser::{self as filechooser, CustomAtlas};
-
 mod config;
+mod egui_filechooser;
 mod paper;
 mod printable;
 mod semaphore;
 mod ttf_subset;
 mod util_3d;
 mod util_gl;
+
+use egui_filechooser as filechooser;
 
 mod ui;
 use ui::*;
@@ -94,7 +95,7 @@ include!(concat!(env!("OUT_DIR"), "/locale/translators.rs"));
 fn set_locale(locale: &str) {
     log::info!("Change locale to {locale}");
     translators::set_locale(locale);
-    easy_imgui_filechooser::set_locale(locale);
+    filechooser::set_locale(locale);
 }
 
 static LANGUAGES: &[(&str, &str)] = &[
@@ -290,8 +291,8 @@ fn create_egui_app(
         current_version: Version::new(env!("CARGO_PKG_VERSION")),
         check_version_status: CheckVersionStatus::Idle,
         option_button_height: 0.0,
-        file_dialog_egui: None,
-        filechooser_atlas: CustomAtlas::default(),
+        file_dialog: None,
+        filechooser_atlas: filechooser::build_custom_atlas(&cc.egui_ctx),
         file_operation: cmd_file_action,
         last_path,
         last_export: PathBuf::new(),
@@ -399,8 +400,8 @@ impl easy_imgui_window::Application for Box<GlobalContext> {
             current_version: Version::new(env!("CARGO_PKG_VERSION")),
             check_version_status: CheckVersionStatus::Idle,
             option_button_height: 0.0,
-            file_dialog_egui: None,
-            filechooser_atlas: CustomAtlas::default(),
+            file_dialog: None,
+            filechooser_atlas: filechooser::CustomAtlas::default(),
             file_operation: cmd_file_action,
             last_path,
             last_export: PathBuf::new(),
@@ -619,7 +620,7 @@ impl FileAction {
 struct FileOperation {
     action: FileAction,
     file_name: PathBuf,
-    file_format: Option<easy_imgui_filechooser::FilterId>,
+    file_format: Option<filechooser::FilterId>,
 }
 
 impl FileOperation {
@@ -629,7 +630,7 @@ impl FileOperation {
     fn new_with_file_format(
         action: FileAction,
         file_name: impl Into<PathBuf>,
-        file_format: Option<easy_imgui_filechooser::FilterId>,
+        file_format: Option<filechooser::FilterId>,
     ) -> FileOperation {
         FileOperation {
             action,
@@ -703,12 +704,12 @@ struct GlobalContext {
     about_visible: bool,
     current_version: Version,
     check_version_status: CheckVersionStatus,
-    file_dialog_egui: Option<FileDialogEgui>,
+    file_dialog: Option<FileDialog>,
     filechooser_atlas: filechooser::CustomAtlas,
     file_operation: Option<FileOperation>,
     last_path: PathBuf,
     last_export: PathBuf,
-    last_export_filter: Option<easy_imgui_filechooser::FilterId>,
+    last_export_filter: Option<filechooser::FilterId>,
     error_message: Option<String>,
     confirmable_action: Option<ConfirmableAction>,
     quit_requested: Option<WithConfirm>,
@@ -717,24 +718,19 @@ struct GlobalContext {
     textures_to_delete: Vec<glr::Texture>,
 }
 
-struct FileDialogEgui {
-    chooser: egui_file_dialog::FileDialog,
+struct FileDialog {
+    chooser: filechooser::FileChooser,
     preview_file: Option<PathBuf>,
     thumbnail_cancellation_guard: Option<CancellationGuard>,
     tex: Option<(egui::TextureHandle, egui::Vec2)>,
     title: String,
     action: FileAction,
     confirm: Option<PathBuf>,
-    read_only: bool,
 }
 
-impl FileDialogEgui {
-    fn new(
-        chooser: egui_file_dialog::FileDialog,
-        title: String,
-        action: FileAction,
-    ) -> FileDialogEgui {
-        FileDialogEgui {
+impl FileDialog {
+    fn new(chooser: filechooser::FileChooser, title: String, action: FileAction) -> FileDialog {
+        FileDialog {
             chooser,
             preview_file: None,
             thumbnail_cancellation_guard: None,
@@ -742,8 +738,27 @@ impl FileDialogEgui {
             title,
             action,
             confirm: None,
-            read_only: false,
         }
+    }
+}
+
+impl filechooser::PreviewBuilder for &Option<(egui::TextureHandle, egui::Vec2)> {
+    fn width(&self) -> f32 {
+        match self {
+            Some(_) => 256.0,
+            None => 0.0,
+        }
+    }
+
+    fn do_ui(&mut self, ui: &mut egui::Ui, _chooser: &filechooser::FileChooser) {
+        let Some((tex, _)) = self.as_ref() else {
+            return;
+        };
+        let ui_rect = ui.available_rect_before_wrap();
+        ui.place(
+            ui_rect,
+            egui::Image::new(tex).fit_to_exact_size(ui_rect.size()),
+        );
     }
 }
 
@@ -1566,7 +1581,7 @@ impl GlobalContext {
             log::info!("Thumbnail loaded {}", full_path.display());
         }
 
-        match self.file_dialog_egui.as_mut() {
+        match self.file_dialog.as_mut() {
             // If the datadialog is still opened and the proper file selected
             Some(fd)
                 if fd
@@ -1988,14 +2003,13 @@ impl GlobalContext {
                 );
             }
             MenuAction::Open(WithConfirm::Confirmed) => {
-                let mut fdc = egui_file_dialog::FileDialogConfig::default();
-                fdc.initial_directory = dbg!(self.last_path.clone());
-                fdc.file_filters.push(filters::craft_egui());
-                fdc.default_file_filter = Some(fdc.file_filters[0].name.clone());
-
-                let mut chooser = egui_file_dialog::FileDialog::with_config(fdc);
-                chooser.pick_file();
-                self.file_dialog_egui = Some(FileDialogEgui::new(
+                let mut chooser = filechooser::FileChooser::new();
+                let _ = chooser.set_path(&self.last_path);
+                chooser
+                    .add_flags(filechooser::Flags::SHOW_READ_ONLY | filechooser::Flags::MUST_EXIST);
+                chooser.add_filter(filters::craft());
+                chooser.add_filter(filters::all_files());
+                self.file_dialog = Some(FileDialog::new(
                     chooser,
                     tr!("Open..."),
                     FileAction::OpenCraft,
@@ -2008,15 +2022,11 @@ impl GlobalContext {
                 }
             }
             MenuAction::SaveAs => {
-                let mut fdc = egui_file_dialog::FileDialogConfig::default();
-                fdc.initial_directory = self.last_path.clone();
-                fdc.save_extensions.push(filters::save_craft_egui());
-                fdc.default_save_extension = Some(fdc.save_extensions[0].name.clone());
-                fdc.default_file_name = String::new();
-
-                let mut chooser = egui_file_dialog::FileDialog::with_config(fdc);
-                chooser.save_file();
-                self.file_dialog_egui = Some(FileDialogEgui::new(
+                let mut chooser = filechooser::FileChooser::new();
+                let _ = chooser.set_path(&self.last_path);
+                chooser.add_filter(filters::craft());
+                chooser.add_filter(filters::all_files());
+                self.file_dialog = Some(FileDialog::new(
                     chooser,
                     tr!("Save as..."),
                     FileAction::SaveAsCraft,
@@ -2030,18 +2040,16 @@ impl GlobalContext {
                 );
             }
             MenuAction::ImportModel(WithConfirm::Confirmed) => {
-                let mut fdc = egui_file_dialog::FileDialogConfig::default();
-                fdc.initial_directory = self.last_path.clone();
-                fdc.file_filters.push(filters::all_models_egui());
-                fdc.file_filters.push(filters::wavefront_egui());
-                fdc.file_filters.push(filters::pepakura_egui());
-                fdc.file_filters.push(filters::stl_egui());
-                fdc.file_filters.push(filters::gltf_egui());
-                fdc.default_file_filter = Some(fdc.file_filters[0].name.clone());
-
-                let mut chooser = egui_file_dialog::FileDialog::with_config(fdc);
-                chooser.pick_file();
-                self.file_dialog_egui = Some(FileDialogEgui::new(
+                let mut chooser = filechooser::FileChooser::new();
+                let _ = chooser.set_path(&self.last_path);
+                chooser.add_flags(filechooser::Flags::MUST_EXIST);
+                chooser.add_filter(filters::all_models());
+                chooser.add_filter(filters::wavefront());
+                chooser.add_filter(filters::pepakura());
+                chooser.add_filter(filters::stl());
+                chooser.add_filter(filters::gltf());
+                chooser.add_filter(filters::all_files());
+                self.file_dialog = Some(FileDialog::new(
                     chooser,
                     tr!("Import model..."),
                     FileAction::ImportModel,
@@ -2055,36 +2063,28 @@ impl GlobalContext {
                 );
             }
             MenuAction::UpdateModel(WithConfirm::Confirmed) => {
-                let mut fdc = egui_file_dialog::FileDialogConfig::default();
-                fdc.initial_directory = self.last_path.clone();
-                fdc.file_filters.push(filters::all_models_egui());
-                fdc.file_filters.push(filters::wavefront_egui());
-                fdc.file_filters.push(filters::pepakura_egui());
-                fdc.file_filters.push(filters::stl_egui());
-                fdc.file_filters.push(filters::gltf_egui());
-                fdc.default_file_filter = Some(fdc.file_filters[0].name.clone());
-
-                let mut chooser = egui_file_dialog::FileDialog::with_config(fdc);
-                chooser.pick_file();
-
-                self.file_dialog_egui = Some(FileDialogEgui::new(
+                let mut chooser = filechooser::FileChooser::new();
+                let _ = chooser.set_path(&self.last_path);
+                chooser.add_flags(filechooser::Flags::MUST_EXIST);
+                chooser.add_filter(filters::all_models());
+                chooser.add_filter(filters::wavefront());
+                chooser.add_filter(filters::pepakura());
+                chooser.add_filter(filters::stl());
+                chooser.add_filter(filters::gltf());
+                chooser.add_filter(filters::all_files());
+                self.file_dialog = Some(FileDialog::new(
                     chooser,
                     tr!("Update with new model..."),
                     FileAction::UpdateObj,
                 ));
             }
             MenuAction::ExportObj => {
-                let mut fdc = egui_file_dialog::FileDialogConfig::default();
-                fdc.initial_directory = self.last_path.clone();
-                fdc.save_extensions.push(filters::save_gltf_egui());
-                //TODO gltf_bin vs gltf_text
-                fdc.save_extensions.push(filters::save_wavefront_egui());
-                fdc.default_save_extension = Some(fdc.save_extensions[0].name.clone());
-                fdc.default_file_name = String::new();
-
-                let mut chooser = egui_file_dialog::FileDialog::with_config(fdc);
-                chooser.save_file();
-                self.file_dialog_egui = Some(FileDialogEgui::new(
+                let mut chooser = filechooser::FileChooser::new();
+                let _ = chooser.set_path(&self.last_path);
+                chooser.add_filter(filters::gltf());
+                chooser.add_filter(filters::wavefront());
+                chooser.add_filter(filters::all_files());
+                self.file_dialog = Some(FileDialog::new(
                     chooser,
                     tr!("Export model..."),
                     FileAction::ExportObj,
@@ -2705,8 +2705,6 @@ impl GlobalContext {
         self.icons_rect[2] = atlas.add_custom_rect([W, H], |img| {
             img.copy_from(&*ICONS_IMG.view(0, H, W, H), 0, 0).unwrap();
         });
-
-        self.filechooser_atlas = filechooser::build_custom_atlas(atlas);
     }
 }
 impl imgui::UiBuilder for Box<GlobalContext> {
@@ -2996,9 +2994,7 @@ impl TextHelper<'_> {
 }
 
 mod filters {
-    use std::path::Path;
-
-    use easy_imgui_filechooser::{Filter, FilterId, Pattern};
+    use super::egui_filechooser::{Filter, FilterId, Pattern};
     use tr::tr;
 
     const ALL_FILES: FilterId = FilterId(0);
@@ -3028,106 +3024,60 @@ mod filters {
         Some(ext)
     }
 
-    pub fn craft_egui() -> egui_file_dialog::FileFilter {
-        let name = tr!("Papercraft") + " (.craft)";
-        let id = egui::Id::unique("craft");
-        egui_file_dialog::FileFilter {
-            id,
-            name,
-            filter: egui_file_dialog::Filter::new(|path: &Path| {
-                path.extension().unwrap_or_default() == "craft"
-            }),
-        }
-    }
-    pub fn save_craft_egui() -> egui_file_dialog::SaveExtension {
-        let name = tr!("Papercraft");
-        let id = egui::Id::unique("craft");
-        egui_file_dialog::SaveExtension {
-            id,
-            name,
-            file_extension: String::from("craft"),
+    pub fn craft() -> Filter {
+        Filter {
+            id: CRAFT,
+            text: tr!("Papercraft") + " (*.craft)",
+            globs: vec![Pattern::new("*.craft").unwrap()],
         }
     }
 
-    pub fn all_models_egui() -> egui_file_dialog::FileFilter {
-        let name = tr!("All models") + " (.obj .pdo .stl .gltf .glb)";
-        let id = egui::Id::unique("all-models");
-        egui_file_dialog::FileFilter {
-            id,
-            name,
-            filter: egui_file_dialog::Filter::new(|path: &Path| {
-                let ext = path.extension().unwrap_or_default();
-                ext == "obj" || ext == "pdo" || ext == "stl" || ext == "gltf" || ext == "glb"
-            }),
+    pub fn all_models() -> Filter {
+        Filter {
+            id: ALL_MODELS,
+            text: tr!("All models") + " (*.obj *.pdo *.stl *.gltf *.glb)",
+            globs: vec![
+                Pattern::new("*.obj").unwrap(),
+                Pattern::new("*.pdo").unwrap(),
+                Pattern::new("*.stl").unwrap(),
+                Pattern::new("*.gltf").unwrap(),
+                Pattern::new("*.glb").unwrap(),
+            ],
         }
     }
 
-    pub fn wavefront_egui() -> egui_file_dialog::FileFilter {
-        let name = tr!("Wavefront") + " (.obj)";
-        let id = egui::Id::unique("wavefront");
-        egui_file_dialog::FileFilter {
-            id,
-            name,
-            filter: egui_file_dialog::Filter::new(|path: &Path| {
-                path.extension().unwrap_or_default() == "obj"
-            }),
+    pub fn wavefront() -> Filter {
+        Filter {
+            id: WAVEFRONT,
+            text: tr!("Wavefront") + " (*.obj)",
+            globs: vec![Pattern::new("*.obj").unwrap()],
         }
     }
 
-    pub fn save_wavefront_egui() -> egui_file_dialog::SaveExtension {
-        let name = tr!("Wavefront");
-        let id = egui::Id::unique("wavefront");
-        egui_file_dialog::SaveExtension {
-            id,
-            name,
-            file_extension: String::from("obj"),
+    pub fn pepakura() -> Filter {
+        Filter {
+            id: PEPAKURA,
+            text: tr!("Pepakura") + " (*.pdo)",
+            globs: vec![Pattern::new("*.pdo").unwrap()],
         }
     }
 
-    pub fn pepakura_egui() -> egui_file_dialog::FileFilter {
-        let name = tr!("Pepakura") + " (.pdo)";
-        let id = egui::Id::unique("pepakura");
-        egui_file_dialog::FileFilter {
-            id,
-            name,
-            filter: egui_file_dialog::Filter::new(|path: &Path| {
-                path.extension().unwrap_or_default() == "pdo"
-            }),
+    pub fn stl() -> Filter {
+        Filter {
+            id: STL,
+            text: tr!("Stl") + " (*.stl)",
+            globs: vec![Pattern::new("*.stl").unwrap()],
         }
     }
 
-    pub fn stl_egui() -> egui_file_dialog::FileFilter {
-        let name = tr!("Stl") + " (.stl)";
-        let id = egui::Id::unique("stl");
-        egui_file_dialog::FileFilter {
-            id,
-            name,
-            filter: egui_file_dialog::Filter::new(|path: &Path| {
-                path.extension().unwrap_or_default() == "stl"
-            }),
-        }
-    }
-
-    pub fn gltf_egui() -> egui_file_dialog::FileFilter {
-        let name = tr!("glTF") + " (.glb .gltf)";
-        let id = egui::Id::unique("gltf");
-        egui_file_dialog::FileFilter {
-            id,
-            name,
-            filter: egui_file_dialog::Filter::new(|path: &Path| {
-                let ext = path.extension().unwrap_or_default();
-                ext == "glb" || ext == "gltf"
-            }),
-        }
-    }
-
-    pub fn save_gltf_egui() -> egui_file_dialog::SaveExtension {
-        let name = tr!("glTF");
-        let id = egui::Id::unique("gltf");
-        egui_file_dialog::SaveExtension {
-            id,
-            name,
-            file_extension: String::from("glb"),
+    pub fn gltf() -> Filter {
+        Filter {
+            id: GLTF,
+            text: tr!("glTF") + " (*.glb *.gltf)",
+            globs: vec![
+                Pattern::new("*.glb").unwrap(),
+                Pattern::new("*.gltf").unwrap(),
+            ],
         }
     }
 
@@ -3347,8 +3297,10 @@ impl eframe::App for GlobalContext {
             }
         }
 
-        // Do the actual FBO rendering
-        self.pre_render_egui();
+        if !ui.will_discard() {
+            // Do the actual FBO rendering
+            self.pre_render_egui();
+        }
     }
 }
 
@@ -3865,7 +3817,6 @@ impl GlobalContext {
 
     fn pre_render_egui(&mut self) {
         self.prepare_render(None, self.rebuild);
-
         if self.rebuild.intersects(RebuildFlags::ANY_REDRAW_SCENE) {
             if self.rebuild.contains(RebuildFlags::SCENE_FBO) {
                 let fbo = BinderFramebuffer::bind(&self.gl_fixs.fbo_scene);
@@ -4981,76 +4932,149 @@ impl GlobalContext {
     }
 
     fn build_modal_file_dialog_egui(&mut self, ui: &mut egui::Ui) {
-        let Some(file_dialog) = &mut self.file_dialog_egui else {
+        let Some(fd) = &mut self.file_dialog else {
             return;
         };
 
-        let picked = file_dialog
-            .chooser
-            .selected_entry()
-            .and_then(|d| if d.is_dir() { None } else { Some(d.as_path()) });
-        if picked != file_dialog.preview_file.as_deref() {
-            file_dialog.preview_file = picked.map(|b| b.to_owned());
-            // Cancel the previous load, if any
-            file_dialog.thumbnail_cancellation_guard = None;
-            if let Some(preview_file) = &file_dialog.preview_file {
-                let ct = CancellationToken::default();
-                file_dialog.thumbnail_cancellation_guard = Some(CancellationGuard(ct.clone()));
+        let _backdrop = egui::Area::new(egui::Id::unique("dialog_backdrop")).show(ui, |ui| {
+            ui.memory_mut(|mem| mem.set_modal_layer(ui.layer_id()));
+            let rect = ui.content_rect();
+            ui.set_min_size(rect.size());
+            ui.painter()
+                .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(100));
+        });
 
-                std::thread::spawn({
-                    let preview_file = preview_file.clone();
-                    let ctx = egui::Context::clone(ui);
-                    let idle_tx = self.idle_tx.clone();
-                    move || {
-                        let image = load_thumbnail(&preview_file, &ct).ok();
-                        let _ = idle_tx.send(Box::new(move |ctx, this| {
-                            if this.thumbnail_loaded_egui(ctx, preview_file, ct, image) {
+        let mut finish_file_dialog = false;
+        let mut open = true;
+        let modal_id = egui::Id::unique("file_dialog");
+        egui::Window::new(&fd.title)
+            .id(modal_id)
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(false)
+            .default_size([920.0, 480.0])
+            .show(ui, |ui| {
+                // force this over the backdrop
+                ui.move_to_top(ui.layer_id());
+
+                let full_path = fd
+                    .chooser
+                    .selected_entry()
+                    .map(|e| fd.chooser.path().join(&e.name));
+                // The selected file has changed: cancel any previous thumbnail and start a new one
+                if fd.preview_file != full_path {
+                    // Cancel the previous load, if any
+                    fd.thumbnail_cancellation_guard = None;
+                    // Prepare the new file
+                    fd.preview_file = full_path;
+
+                    // Skip directories
+                    if let Some(preview_file) = &fd.preview_file {
+                        let ct = CancellationToken::default();
+                        fd.thumbnail_cancellation_guard = Some(CancellationGuard(ct.clone()));
+                        std::thread::spawn({
+                            let preview_file = preview_file.clone();
+                            let ctx = egui::Context::clone(ui);
+                            let idle_tx = self.idle_tx.clone();
+                            move || {
+                                let image = load_thumbnail(&preview_file, &ct).ok();
+                                let _ = idle_tx.send(Box::new(move |ctx, this| {
+                                    if this.thumbnail_loaded_egui(ctx, preview_file, ct, image) {
+                                        ctx.request_repaint();
+                                    }
+                                }));
                                 ctx.request_repaint();
                             }
-                        }));
-                        ctx.request_repaint();
-                    }
-                });
-            }
-        }
-
-        let show_read_only = file_dialog.action == FileAction::OpenCraft;
-        let show_thumbnail = file_dialog.tex.is_some();
-
-        // Do we need the right panel?
-        if !show_read_only && !show_thumbnail {
-            file_dialog.chooser.update(ui);
-        } else {
-            file_dialog
-                .chooser
-                .update_with_right_panel_ui(ui, &mut |ui, fd| {
-                    if show_read_only {
-                        egui::Panel::bottom("status").show(ui, |ui| {
-                            ui.checkbox(&mut file_dialog.read_only, tr!("Read only"));
                         });
                     }
+                }
+                let chooser_options =
+                    filechooser::UiParameters::new(&self.filechooser_atlas).with_preview(&fd.tex);
+                let res = fd.chooser.do_ui(ui, chooser_options);
 
-                    if let Some((handle, _tex_sz)) = &file_dialog.tex {
-                        egui::CentralPanel::no_frame().show(ui, |ui| {
-                            let ui_rect = ui.available_rect_before_wrap();
-                            ui.place(
-                                ui_rect,
-                                egui::Image::new(handle).fit_to_exact_size(ui_rect.size()),
-                            );
-                        });
+                match res {
+                    filechooser::Output::Continue => {}
+                    filechooser::Output::Cancel => {
+                        finish_file_dialog = true;
                     }
-                });
-        }
+                    filechooser::Output::Ok => {
+                        let file_format = fd.chooser.active_filter();
+                        let file = fd.chooser.full_path(filters::ext(file_format));
+                        if let Some(path) = file.parent() {
+                            path.clone_into(&mut self.last_path);
+                        }
+                        let action = if fd.action == FileAction::OpenCraft && fd.chooser.read_only()
+                        {
+                            FileAction::OpenCraftReadOnly
+                        } else {
+                            fd.action
+                        };
 
-        if let Some(path) = file_dialog.chooser.take_picked() {
-            let action = if file_dialog.action == FileAction::OpenCraft && file_dialog.read_only {
-                FileAction::OpenCraftReadOnly
-            } else {
-                file_dialog.action
-            };
-            //TODO confirm
-            //TODO fd.chooser.active_filter()));
-            self.file_operation = Some(FileOperation::new_with_file_format(action, path, None));
+                        // A confirmation dialog is shown if the user:
+                        // * Tries to open a file that doesn't exist.
+                        // * Tries to save a file that does exist.
+                        match (action.is_save(), file.exists()) {
+                            (true, true) | (false, false) => {
+                                fd.confirm = Some(file);
+                            }
+                            _ => {
+                                finish_file_dialog = true;
+                                self.file_operation = Some(FileOperation::new_with_file_format(
+                                    action,
+                                    file,
+                                    file_format,
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                if let Some(confirm_name) = fd.confirm.take() {
+                    let name = confirm_name
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy();
+                    let reply = if fd.action.is_save() {
+                        do_modal_dialog_egui(
+                            ui,
+                            &tr!("Overwrite?"),
+                            "FileDialogConfirm",
+                            &tr!(
+                                "The file '{}' already exists!\nWould you like to overwrite it?",
+                                name
+                            ),
+                            Some(&tr!("Cancel")),
+                            Some(&tr!("Continue")),
+                        )
+                    } else {
+                        do_modal_dialog_egui(
+                            ui,
+                            &tr!("Error!"),
+                            "FileDialogConfirm",
+                            &tr!("The file '{}' doesn't exist!", name),
+                            Some(&tr!("OK")),
+                            None,
+                        )
+                    };
+                    match reply {
+                        ModalResult::Closed(true) => {
+                            finish_file_dialog = true;
+                            self.file_operation = Some(FileOperation::new_with_file_format(
+                                fd.action,
+                                confirm_name,
+                                fd.chooser.active_filter(),
+                            ));
+                        }
+                        ModalResult::Closed(false) => {}
+                        _ => {
+                            fd.confirm = Some(confirm_name);
+                        }
+                    }
+                }
+            });
+
+        if finish_file_dialog || !open {
+            self.file_dialog = None;
         }
     }
 

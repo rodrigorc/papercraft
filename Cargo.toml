@@ -56,6 +56,8 @@ log = "0.4"
 env_logger = "0.11"
 flate2 = "1"
 fxhash = "0.2"
+glob = "0.3"
+bytesize = "2"
 signal-hook = "0.4"
 maybe-owned = { version = "0.3", features = ["serde"] }
 tr = { version = "0.1.10", default-features = false }
@@ -63,9 +65,9 @@ tr = { version = "0.1.10", default-features = false }
 lopdf = "0.46.0"
 time = { version = "0.3", features = ["local-offset"] }
 
-easy-imgui-window =  "0.25.0"
+easy-imgui-window =  "0.26.0"
 # shouldn't be needed
-easy-imgui-renderer =  "0.25.0"
+easy-imgui-renderer =  "0.26.0"
 easy-imgui-filechooser = { version = "0.6", features = ["tr"] }
 
 sys-locale = "0.3"
@@ -76,8 +78,11 @@ num_cpus = "1.17.0"
 
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "default-tls"] }
 
-eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "default_fonts", "links", "system_fonts", "wayland", "glow", "x11"] }
-egui = { version = "0.37.0", features = ["mint"] }
-egui_glow = "0.37.0"
-egui-file-dialog = "0.16.0"
-#egui_extras = { version = "0.37.0", features = ["image"] }
+eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "links", "system_fonts", "wayland", "glow", "x11"] }
+egui = { version = "0.38.0", features = ["mint"] }
+egui_glow = "0.38.0"
+egui_extras = "0.38.0"
+# egui-file-dialog = "0.16.0"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = ["Win32_Storage_FileSystem"] }

@@ -28,7 +28,7 @@ impl GlobalContext {
         &mut self,
         imgui: &imgui::Context,
         file_name: &Path,
-        file_format: Option<easy_imgui_filechooser::FilterId>,
+        file_format: Option<filechooser::FilterId>,
     ) -> Result<()> {
         use crate::filters;
 

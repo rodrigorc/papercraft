@@ -4,11 +4,9 @@ use cgmath::{Deg, Rad, Vector3, prelude::*};
 use easy_imgui_window::{
     EventLoopExt,
     easy_imgui::{
-        self as imgui, Color, ColorEditFlags, MouseButton, TextureUniqueId, Vector2, id, lbl,
-        lbl_id, vec2,
+        self as imgui, Color, ColorEditFlags, MouseButton, Vector2, id, lbl, lbl_id, vec2,
     },
     easy_imgui_renderer::{
-        Renderer,
         easy_imgui_opengl::{
             self as glr, BinderDrawFramebuffer, BinderFramebuffer, BinderReadFramebuffer,
             BinderRenderbuffer, GlContext, Rgba,
@@ -23,7 +21,7 @@ use image::{EncodableLayout, GenericImage, GenericImageView, Pixel};
 use std::{
     io::Read,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, atomic::AtomicPtr},
+    sync::{Arc, LazyLock, Mutex, atomic::AtomicPtr},
     time::Instant,
 };
 use tr::tr;
@@ -195,7 +193,15 @@ fn create_egui_app(
         .entry(egui::FontFamily::Proportional)
         .or_default()
         .insert(0, mplus);
-    cc.egui_ctx.set_fonts(fonts);
+    //cc.egui_ctx.set_fonts(fonts);
+    cc.egui_ctx.add_font(egui::FontInsert::new(
+        "M+1",
+        egui::FontData::from_static(MPLUS_TTF),
+        vec![egui::InsertFontFamily {
+            family: egui::FontFamily::Proportional,
+            priority: egui::FontPriority::Highest,
+        }],
+    ));
     cc.egui_ctx.global_style_mut(|st| {
         st.text_styles.get_mut(&egui::TextStyle::Body).unwrap().size = 14.0;
         st.text_styles
@@ -263,7 +269,6 @@ fn create_egui_app(
         gl_fixs,
         gl_model,
         gl_view,
-        font_glyph_inv_map: FxHashMap::default(),
         font_default: imgui::FontId::default(),
         font_default_size: 1.0,
         font_big_size: 1.0,
@@ -372,7 +377,6 @@ impl easy_imgui_window::Application for Box<GlobalContext> {
             gl_fixs,
             gl_model,
             gl_view,
-            font_glyph_inv_map: FxHashMap::default(),
             font_default: imgui::FontId::default(),
             font_default_size: 1.0,
             font_big_size: 1.0,
@@ -557,6 +561,8 @@ fn build_gl_fixs(gl: GlContext) -> Result<GlFixedObjects> {
 
         prg_quad,
         prg_text,
+
+        font_tex: Mutex::new(None),
     })
 }
 
@@ -581,6 +587,8 @@ struct GlFixedObjects {
     prg_paper_line_dash: glr::Program,
     prg_quad: glr::Program,
     prg_text: glr::Program,
+
+    font_tex: Mutex<Option<glow::Texture>>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -675,7 +683,6 @@ struct GlobalContext {
     gl_fixs: Arc<GlFixedObjects>,
     gl_model: GlModel,
     gl_view: GlView,
-    font_glyph_inv_map: FxHashMap<imgui::FontId, FontGlyphInvMap>,
     font_default: imgui::FontId,
     font_default_size: f32,
     font_big_size: f32,
@@ -1694,7 +1701,7 @@ impl GlobalContext {
             }
             FileAction::ExportObj => self.export_obj(file_name)?,
             FileAction::GeneratePrintable => {
-                // TODO self.generate_printable(imgui, file_name, action.file_format)?;
+                self.generate_printable(None, file_name, action.file_format)?;
             }
         }
         Ok(())
@@ -1928,7 +1935,7 @@ impl GlobalContext {
     }
 
     /// Prepares the document and rebuilds the GL objects for a render.
-    fn prepare_render(&mut self, ui: Option<&Ui>, rebuild: RebuildFlags) {
+    fn prepare_render(&mut self, ui: &mut egui::Ui, rebuild: RebuildFlags) {
         self.data.prepare_render(rebuild);
 
         let inputs = self.data.render_inputs();
@@ -1936,15 +1943,7 @@ impl GlobalContext {
             self.gl_view.pages_rebuild(&inputs);
         }
         if rebuild.contains(RebuildFlags::PAPER) {
-            let text_helper = ui.map(|ui| TextHelper {
-                ui,
-                font_id: self.font_default,
-                font_render_size: self.font_render_size,
-                font_glyph_inv_map: self
-                    .font_glyph_inv_map
-                    .entry(self.font_default)
-                    .or_default(),
-            });
+            let text_helper = TextHelper { ui };
             self.gl_view.paper_rebuild(
                 &inputs,
                 text_helper,
@@ -2091,7 +2090,31 @@ impl GlobalContext {
                 ));
             }
             MenuAction::GeneratePrintable => {
-                // TODO
+                use std::ffi::OsStr;
+
+                let (last_path, last_file) = if self.last_export.as_os_str().is_empty() {
+                    (self.last_path.as_path(), OsStr::new(""))
+                } else {
+                    let last_path = self.last_export.parent().unwrap_or_else(|| Path::new(""));
+                    let last_file = self.last_export.file_name().unwrap_or_default();
+                    (last_path, last_file)
+                };
+                let mut chooser = filechooser::FileChooser::new();
+                let _ = chooser.set_path(last_path);
+                chooser.set_file_name(last_file);
+                chooser.add_filter(filters::pdf());
+                chooser.add_filter(filters::svg());
+                chooser.add_filter(filters::svg_multipage());
+                chooser.add_filter(filters::png());
+                chooser.add_filter(filters::all_files());
+                if let Some(f) = self.last_export_filter {
+                    chooser.set_active_filter(f);
+                }
+                self.file_dialog = Some(FileDialog::new(
+                    chooser,
+                    tr!("Generate Printable..."),
+                    FileAction::GeneratePrintable,
+                ));
             }
             MenuAction::ToggleDocProperties { ignore_changes } => {
                 match &self.options_opened {
@@ -2429,21 +2452,13 @@ fn render_paper(
 
         gl.disable(glow::STENCIL_TEST);
 
+        let font_tex = *gl_fixs.font_tex.lock().unwrap();
         // Draw the texts
-        if let Some(imgui) = imgui {
+        if let Some(font_tex) = font_tex {
             if ui.show_texts {
                 gl.active_texture(glow::TEXTURE0);
-                for (ut, pt) in &gl_view.paper_text {
-                    gl.bind_texture(
-                        glow::TEXTURE_2D,
-                        Renderer::unmap_tex(
-                            imgui
-                                .io()
-                                .font_atlas()
-                                .get_texture_by_unique_id(*ut)
-                                .unwrap(),
-                        ),
-                    );
+                for (_ut, pt) in &gl_view.paper_text {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(font_tex));
                     gl_fixs.prg_text.draw(&u, pt, glow::TRIANGLES);
                 }
             }
@@ -2737,6 +2752,8 @@ impl imgui::UiBuilder for Box<GlobalContext> {
             });
 
         // Check if the atlas textures are still valid.
+        // TODO
+        /*
         let text_ok = self
             .gl_view
             .paper_text
@@ -2746,13 +2763,14 @@ impl imgui::UiBuilder for Box<GlobalContext> {
             // If not, rebuild the texts, paper that contains the texts.
             self.rebuild |= RebuildFlags::PAPER;
         }
+        */
 
         if self.data.ui.show_texts {
             // SHOW_TEXTS is handled a bit differently.
             self.rebuild |= RebuildFlags::SHOW_TEXTS;
         }
 
-        self.prepare_render(Some(ui), self.rebuild);
+        //self.prepare_render(UiAlt::ImGui(ui), self.rebuild);
     }
 
     fn pre_render(&mut self, imgui: &mut imgui::CurrentContext<'_>) {
@@ -2879,31 +2897,39 @@ fn printable_island_name(
     }
 }
 
+enum UiAlt<'a> {
+    ImGui(&'a Ui),
+    Egui(&'a mut egui::Ui),
+}
+
 struct TextHelper<'a> {
-    // To use the imgui fonts we need a Ui.
-    ui: &'a Ui,
-    font_id: imgui::FontId,
-    font_render_size: f32,
-    font_glyph_inv_map: &'a mut FontGlyphInvMap,
+    // For now we (ab)use the egui font atlas
+    ui: &'a mut egui::Ui,
 }
 
 impl TextHelper<'_> {
-    fn make_text(
-        &mut self,
-        pt: &PrintableText,
-        vs: &mut Vec<(TextureUniqueId, Vec<util_gl::MVertexText>)>,
-    ) {
+    fn make_text(&mut self, pt: &PrintableText, vs: &mut Vec<((), Vec<util_gl::MVertexText>)>) {
         let ttf = &*MPLUS_FONT_TTF;
-        let baked_font = self
-            .ui
-            .get_font_baked(self.font_id, self.font_render_size, Some(1.0));
+
+        let ui = &mut *self.ui;
+
+        let tex_font_size = 128.0;
+        let font_id = egui::FontId::new(tex_font_size, egui::FontFamily::Proportional);
+
+        let tex_res = ui
+            .tex_manager()
+            .read()
+            .meta(egui::TextureId::default())
+            .unwrap()
+            .resolution;
 
         let font_scale = ttf.scaler(pt.size);
-        let atlas_font_scale = ttf.legacy_scaler(self.font_render_size);
-
+        let tex_scale = ttf.scaler(tex_font_size);
+        // x is the advance in tex coordinates
         let mut x = 0.0;
         let liga_source = ttf_subset::LigatureSource::default();
         let width = || font_scale.scale(ttf_subset::measure_text(&pt.text, ttf, liga_source));
+        // x_offset is the horizontal position in mm
         let x_offset = match pt.align {
             TextAlign::Near => 0.0,
             TextAlign::Center => -width() / 2.0,
@@ -2918,7 +2944,7 @@ impl TextHelper<'_> {
             // Alignment of the text
             * Matrix3::from_translation(vec2(x_offset, 0.0))
             // The quads use atlas_font metrics, convert to proper font size
-            * Matrix3::from_scale(font_scale.factor() / atlas_font_scale.factor())
+            * Matrix3::from_scale(font_scale.factor() / tex_scale.factor())
             ;
 
         let glyphs = ttf_subset::encode_glyphs(&pt.text, ttf, liga_source, None);
@@ -2926,55 +2952,59 @@ impl TextHelper<'_> {
         for glyph_id in glyphs {
             let c = match ttf.unmap_glyph(glyph_id) {
                 Some(ttf_subset::Char(c)) => c,
-                None => {
+                None => continue,
+                /* {
                     let custom_c = self.font_glyph_inv_map.unmap_glyph(glyph_id);
-                    let ff = self.ui.get_font(self.font_id);
+                    let ff = ui.get_font(self.font_id);
                     ff.add_remap_codepoint_to_glyph(
                         char::from_u32(u32::from(custom_c)).unwrap(),
                         0,
                         glyph_id.0 as i32,
                     );
                     custom_c
-                }
+                } */
             };
-            let glyph = baked_font.find_glyph(char::try_from(c as u32).unwrap());
-            let unique_id = self.ui.io().font_atlas().current_texture_unique_id();
+            let glyph = find_glyph(ui, char::try_from(c as u32).unwrap(), &font_id);
             if let Some(kern) = prev_glyph_id.and_then(|prev| ttf.kerning(prev, glyph_id)) {
-                x += atlas_font_scale.scale(kern);
+                x += tex_scale.scale(kern);
             }
-            let mut p0 = glyph.p0();
-            let mut p1 = glyph.p1();
+            // This adjusts the baselline and the x-lead
+            let p0 = glyph.uv_rect.offset;
+            let p1 = p0 + glyph.uv_rect.size;
+            let uv0 = glyph.uv_rect.min;
+            let uv1 = glyph.uv_rect.max;
+            let mut p0 = vec2(p0.x, p0.y);
+            let mut p1 = vec2(p1.x, p1.y);
+            let uv0 = vec2(
+                uv0[0] as f32 / tex_res[0] as f32,
+                uv0[1] as f32 / tex_res[1] as f32,
+            );
+            let uv1 = vec2(
+                uv1[0] as f32 / tex_res[0] as f32,
+                uv1[1] as f32 / tex_res[1] as f32,
+            );
             p0.x += x;
             p1.x += x;
-            // vertical Y refers to the baseline
-            p0.y -= baked_font.Ascent;
-            p1.y -= baked_font.Ascent;
 
             let mut vertices = [
-                util_gl::MVertexText {
-                    pos: p0,
-                    uv: glyph.uv0(),
-                },
+                util_gl::MVertexText { pos: p0, uv: uv0 },
                 util_gl::MVertexText {
                     pos: vec2(p1.x, p0.y),
-                    uv: vec2(glyph.uv1().x, glyph.uv0().y),
+                    uv: vec2(uv1.x, uv0.y),
                 },
                 util_gl::MVertexText {
                     pos: vec2(p0.x, p1.y),
-                    uv: vec2(glyph.uv0().x, glyph.uv1().y),
+                    uv: vec2(uv0.x, uv1.y),
                 },
                 util_gl::MVertexText {
                     pos: vec2(p0.x, p1.y),
-                    uv: vec2(glyph.uv0().x, glyph.uv1().y),
+                    uv: vec2(uv0.x, uv1.y),
                 },
                 util_gl::MVertexText {
                     pos: vec2(p1.x, p0.y),
-                    uv: vec2(glyph.uv1().x, glyph.uv0().y),
+                    uv: vec2(uv1.x, uv0.y),
                 },
-                util_gl::MVertexText {
-                    pos: p1,
-                    uv: glyph.uv1(),
-                },
+                util_gl::MVertexText { pos: p1, uv: uv1 },
             ];
             for v in &mut vertices {
                 let p = matrix.transform_point(Point2::from_vec(v.pos)).to_vec();
@@ -2982,15 +3012,22 @@ impl TextHelper<'_> {
                 v.pos.y = p.y;
             }
 
-            if let Some(vs) = vs.iter_mut().find(|v| v.0 == unique_id) {
+            if let Some(vs) = vs.iter_mut().find(|v| v.0 == ()) {
                 vs.1.extend(vertices);
             } else {
-                vs.push((unique_id, vertices.into()));
+                vs.push(((), vertices.into()));
             }
-            x += atlas_font_scale.scale(ttf.glyph_advance_width(glyph_id));
+            x += tex_scale.scale(ttf.glyph_advance_width(glyph_id));
             prev_glyph_id = Some(glyph_id);
         }
     }
+}
+
+pub fn find_glyph(ctx: &egui::Context, c: char, font_id: &egui::FontId) -> epaint::text::Glyph {
+    let text = c.to_string();
+    let galley =
+        ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text, font_id.clone(), egui::Color32::WHITE));
+    galley.rows[0].row.glyphs[0]
 }
 
 mod filters {
@@ -3299,7 +3336,7 @@ impl eframe::App for GlobalContext {
 
         if !ui.will_discard() {
             // Do the actual FBO rendering
-            self.pre_render_egui();
+            self.pre_render_egui(ui);
         }
     }
 }
@@ -3815,8 +3852,12 @@ impl GlobalContext {
         menu_action
     }
 
-    fn pre_render_egui(&mut self) {
-        self.prepare_render(None, self.rebuild);
+    fn pre_render_egui(&mut self, ui: &mut egui::Ui) {
+        if self.data.ui.show_texts {
+            // SHOW_TEXTS is handled a bit differently.
+            self.rebuild |= RebuildFlags::SHOW_TEXTS;
+        }
+        self.prepare_render(ui, self.rebuild);
         if self.rebuild.intersects(RebuildFlags::ANY_REDRAW_SCENE) {
             if self.rebuild.contains(RebuildFlags::SCENE_FBO) {
                 let fbo = BinderFramebuffer::bind(&self.gl_fixs.fbo_scene);
@@ -3958,6 +3999,10 @@ impl GlobalContext {
                 let gl_fixs = self.gl_fixs.clone();
                 Arc::new(egui_glow::CallbackFn::new(move |info, _painter| {
                     unsafe {
+                        if let Some(t) = _painter.texture(egui::TextureId::default()) {
+                            *gl_fixs.font_tex.lock().unwrap() = Some(t);
+                        }
+
                         let vp = info.viewport_in_pixels();
                         // blit the FBO to the real FB
                         let _read_fb_binder = BinderReadFramebuffer::bind(&gl_fixs.fbo_scene);

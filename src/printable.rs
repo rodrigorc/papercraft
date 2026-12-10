@@ -26,7 +26,7 @@ fn file_name_for_page(file_name: &Path, page: u32) -> PathBuf {
 impl GlobalContext {
     pub fn generate_printable(
         &mut self,
-        imgui: &imgui::Context,
+        imgui: Option<&imgui::Context>,
         file_name: &Path,
         file_format: Option<filechooser::FilterId>,
     ) -> Result<()> {
@@ -42,7 +42,7 @@ impl GlobalContext {
             (Some("pdf"), _) => self.generate_pdf(file_name),
             (Some("svg"), Some(filters::SVG_MULTIPAGE)) => self.generate_svg_multipage(file_name),
             (Some("svg"), _) => self.generate_svg(file_name),
-            (Some("png"), _) => self.generate_png(imgui.io().font_atlas(), file_name),
+            (Some("png"), _) => self.generate_png(file_name),
             _ => anyhow::bail!(
                 "{}",
                 tr!(
@@ -91,7 +91,7 @@ impl GlobalContext {
                 self.data.papercraft(),
                 &self.gl_model,
                 &self.gl_view,
-                None,
+                /*render_text*/ false,
                 |page, pixbuf, _, texts, _| {
                     let streams = sem_results.wait_with(2, std::mem::take);
 
@@ -329,7 +329,7 @@ impl GlobalContext {
                 self.data.papercraft(),
                 &self.gl_model,
                 &self.gl_view,
-                None,
+                /*render_text*/ false,
                 |page, pixbuf, extra, texts, lines_by_island| {
                     sem_results.wait(1);
 
@@ -636,7 +636,7 @@ impl GlobalContext {
                 self.data.papercraft(),
                 &self.gl_model,
                 &self.gl_view,
-                None,
+                /*render_text*/ false,
                 |page, pixbuf, extra, texts, lines_by_island| {
                     sem_results.wait(1);
 
@@ -701,7 +701,7 @@ impl GlobalContext {
         Ok(())
     }
 
-    fn generate_png(&self, font_atlas: &imgui::FontAtlas, file_name: &Path) -> Result<()> {
+    fn generate_png(&self, file_name: &Path) -> Result<()> {
         let file_name = PathBuf::from(file_name);
 
         let sem_results = Semaphore::new_with_cpu_num(Vec::<Result<()>>::new());
@@ -712,7 +712,7 @@ impl GlobalContext {
                 self.data.papercraft(),
                 &self.gl_model,
                 &self.gl_view,
-                Some(font_atlas),
+                /*render_text*/ true,
                 |page, pixbuf, _, _texts, _| {
                     sem_results.wait(1);
 
@@ -754,7 +754,7 @@ fn generate_pages<F>(
     papercraft: &Papercraft,
     gl_model: &GlModel,
     gl_view: &GlView,
-    font_atlas: Option<&imgui::FontAtlas>,
+    render_text: bool,
     mut do_page_fn: F,
 ) -> Result<()>
 where
@@ -874,6 +874,8 @@ where
         let mut texts = Vec::new();
         let (lines_by_island, extra) = lines_by_island(papercraft);
 
+        let font_tex = *gl_fixs.font_tex.lock().unwrap();
+
         for page in 0..page_count {
             log::debug!("Rendering page {}", page + 1);
 
@@ -889,15 +891,13 @@ where
             };
 
             // Draw the texts
-            if let Some(font_atlas) = font_atlas.as_ref()
+            if render_text
+                && let Some(font_tex) = font_tex
                 && options.edge_id_position == EdgeIdPosition::Outside
             {
                 gl.active_texture(glow::TEXTURE0);
-                for (ut, pt) in &gl_view.paper_text {
-                    gl.bind_texture(
-                        glow::TEXTURE_2D,
-                        Renderer::unmap_tex(font_atlas.get_texture_by_unique_id(*ut).unwrap()),
-                    );
+                for (_ut, pt) in &gl_view.paper_text {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(font_tex));
                     gl_fixs.prg_text.draw(&u, pt, glow::TRIANGLES);
                 }
             }
@@ -963,15 +963,13 @@ where
             );
 
             // Draw the texts
-            if let Some(font_atlas) = font_atlas.as_ref()
+            if render_text
+                && let Some(font_tex) = font_tex
                 && options.edge_id_position == EdgeIdPosition::Inside
             {
                 gl.active_texture(glow::TEXTURE0);
                 for (ut, pt) in &gl_view.paper_text {
-                    gl.bind_texture(
-                        glow::TEXTURE_2D,
-                        Renderer::unmap_tex(font_atlas.get_texture_by_unique_id(*ut).unwrap()),
-                    );
+                    gl.bind_texture(glow::TEXTURE_2D, Some(font_tex));
                     gl_fixs.prg_text.draw(&u, pt, glow::TRIANGLES);
                 }
             }

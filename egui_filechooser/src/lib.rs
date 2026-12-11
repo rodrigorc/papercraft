@@ -1445,11 +1445,6 @@ fn table_row_height(ui: &egui::Ui) -> f32 {
         .max(18.0)
 }
 
-/// The width of an icon-only button such as the "show hidden files" toggle.
-fn icon_button_width(ui: &egui::Ui) -> f32 {
-    (icon_size(ui) + 2.0 * ui.spacing().button_padding.x).max(ui.spacing().interact_size.y)
-}
-
 fn format_datetime(modified: OffsetDateTime) -> String {
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",

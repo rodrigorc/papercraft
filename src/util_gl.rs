@@ -1,9 +1,8 @@
-use crate::glr::{self, Rgba, UniformField};
+use crate::glr::{self, Rgba, UniformField, attrib, uniform};
 use crate::paper::MaterialIndex;
 use crate::util_3d::*;
 use anyhow::{Result, anyhow};
 use cgmath::vec2;
-use easy_imgui_window::easy_imgui_renderer::easy_imgui_opengl::{attrib, uniform};
 
 //////////////////////////////////////
 // Uniforms and vertices

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use easy_imgui_window::easy_imgui_renderer::glow;
+use easy_opengl::glow;
 use serde_json::json;
 use std::{
     borrow::Cow,

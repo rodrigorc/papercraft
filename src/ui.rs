@@ -4,12 +4,9 @@ use std::ops::ControlFlow;
 
 use anyhow::Result;
 use cgmath::{Deg, Rad, prelude::*};
-use easy_imgui_window::{
-    easy_imgui::{KeyMod, vec2},
-    easy_imgui_renderer::{
-        easy_imgui_opengl::GlContext,
-        glow::{self, HasContext},
-    },
+use easy_opengl::{
+    GlContext,
+    glow::{self, HasContext},
 };
 use fxhash::{FxHashMap, FxHashSet};
 use image::DynamicImage;
@@ -19,7 +16,7 @@ use crate::{
     paper::{IslandOrder, MoveInOrderDirection},
 };
 use crate::{
-    PrintableText, TextAlign,
+    KeyMod, PrintableText, TextAlign,
     glr::{self, Rgba},
 };
 use crate::{
@@ -32,7 +29,9 @@ use crate::{
 };
 use crate::{
     paper::IslandFaceKey,
-    util_3d::{self, Matrix2, Matrix3, Matrix4, Point2, Point3, Quaternion, Vector2, Vector3},
+    util_3d::{
+        self, Matrix2, Matrix3, Matrix4, Point2, Point3, Quaternion, Vector2, Vector3, vec2,
+    },
 };
 use crate::{
     paper::{
@@ -88,7 +87,7 @@ pub struct GlView {
     pub paper_vertices_flap_edge: glr::DynamicVertexArray<MVertex2DLine>,
     pub paper_vertices_edge_sel: glr::DynamicVertexArray<MVertex2DLine>,
     pub paper_vertices_shadow_flap: glr::DynamicVertexArray<MVertex2DColor>,
-    pub paper_text: Vec<((), glr::DynamicVertexArray<MVertexText>)>,
+    pub paper_text: glr::DynamicVertexArray<MVertexText>,
 
     // 2D background
     pub paper_vertices_page: glr::DynamicVertexArray<MVertex2DColor>,
@@ -394,7 +393,7 @@ pub struct PaperDrawFaceArgs {
     vertices_flap: Vec<MVertex2DColor>,
     vertices_flap_edge: Vec<Line2D>,
     vertices_shadow_flap: Vec<MVertex2DColor>,
-    vertices_text: Vec<((), Vec<MVertexText>)>,
+    vertices_text: Vec<MVertexText>,
 
     // Optional fields:
     flap_cache: Option<Vec<(FaceIndex, FlapVertices)>>,
@@ -1272,7 +1271,7 @@ impl GlView {
         let paper_vertices_page = glr::DynamicVertexArray::new(gl)?;
         let paper_vertices_margin = glr::DynamicVertexArray::new(gl)?;
 
-        let paper_text = Vec::new();
+        let paper_text = glr::DynamicVertexArray::new(gl)?;
 
         Ok(GlView {
             vertices_sel,
@@ -1479,12 +1478,7 @@ impl GlView {
         self.paper_vertices_shadow_flap
             .set(args.vertices_shadow_flap);
 
-        self.paper_text.clear();
-        for vt in args.vertices_text {
-            let mut a = glr::DynamicVertexArray::new(self.paper_vertices.gl()).unwrap();
-            a.set(vt.1);
-            self.paper_text.push((vt.0, a));
-        }
+        self.paper_text.set(args.vertices_text);
     }
 
     pub fn pages_rebuild(&mut self, inputs: &RenderInputs) {

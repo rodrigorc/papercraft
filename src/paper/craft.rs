@@ -3,11 +3,10 @@ use std::ops::ControlFlow;
 use std::{cell::RefCell, rc::Rc};
 
 use crate::ui::EdgeDrawKind;
-use crate::util_3d;
+use crate::util_3d::{self, Color};
 use crate::util_gl::MLine3DStatus;
 use cgmath::{Deg, Rad, prelude::*};
-use easy_imgui_window::easy_imgui::Color;
-use easy_imgui_window::easy_imgui_renderer::easy_imgui_opengl::Rgba;
+use easy_opengl::Rgba;
 use fxhash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use slotmap::{SlotMap, new_key_type};

@@ -1,0 +1,15 @@
+[package]
+name = "egui_filechooser"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+egui = { version = "0.38.0", default-features = false }
+egui_extras = { version = "0.38.0", default-features = false }
+zip = "9.0.5"
+bytesize = "2"
+glob = "0.3"
+image = { version = "0.25", default-features = false, features = ["png"] }
+time = { version = "0.3", features = ["local-offset"] }
+tr = { version = "0.1.10", default-features = false }
+bitflags = "2.13.2"

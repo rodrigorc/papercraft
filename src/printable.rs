@@ -26,7 +26,6 @@ fn file_name_for_page(file_name: &Path, page: u32) -> PathBuf {
 impl GlobalContext {
     pub fn generate_printable(
         &mut self,
-        imgui: Option<&imgui::Context>,
         file_name: &Path,
         file_format: Option<filechooser::FilterId>,
     ) -> Result<()> {
@@ -896,10 +895,10 @@ where
                 && options.edge_id_position == EdgeIdPosition::Outside
             {
                 gl.active_texture(glow::TEXTURE0);
-                for (_ut, pt) in &gl_view.paper_text {
-                    gl.bind_texture(glow::TEXTURE_2D, Some(font_tex));
-                    gl_fixs.prg_text.draw(&u, pt, glow::TRIANGLES);
-                }
+                gl.bind_texture(glow::TEXTURE_2D, Some(font_tex));
+                gl_fixs
+                    .prg_text
+                    .draw(&u, &gl_view.paper_text, glow::TRIANGLES);
             }
 
             // Line Flaps
@@ -968,10 +967,10 @@ where
                 && options.edge_id_position == EdgeIdPosition::Inside
             {
                 gl.active_texture(glow::TEXTURE0);
-                for (ut, pt) in &gl_view.paper_text {
-                    gl.bind_texture(glow::TEXTURE_2D, Some(font_tex));
-                    gl_fixs.prg_text.draw(&u, pt, glow::TRIANGLES);
-                }
+                gl.bind_texture(glow::TEXTURE_2D, Some(font_tex));
+                gl_fixs
+                    .prg_text
+                    .draw(&u, &gl_view.paper_text, glow::TRIANGLES);
             }
 
             // End render

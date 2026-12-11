@@ -419,6 +419,17 @@ pub fn ortho2d_zero(width: f32, height: f32) -> Matrix3 {
     )
 }
 
+/// Helper function to create a `Vector2`.
+/*
+pub fn to_v2(v: impl Into<mint::Vector2<f32>>) -> Vector2 {
+    let v = v.into();
+    Vector2 { x: v.x, y: v.y }
+}*/
+/// Helper function to create a `Vector2`.
+pub const fn vec2(x: f32, y: f32) -> Vector2 {
+    Vector2 { x, y }
+}
+
 pub fn _to_evec2(v: impl Into<cgmath::mint::Vector2<f32>>) -> egui::Vec2 {
     let v = v.into();
     egui::Vec2::new(v.x, v.y)
@@ -427,4 +438,46 @@ pub fn _to_evec2(v: impl Into<cgmath::mint::Vector2<f32>>) -> egui::Vec2 {
 pub fn to_epos2(v: impl Into<cgmath::mint::Vector2<f32>>) -> egui::Pos2 {
     let v = v.into();
     egui::Pos2::new(v.x, v.y)
+}
+
+/// A color is stored as a `[r, g, b, a]`, each value between 0.0 and 1.0.
+#[derive(Debug, Copy, Clone, PartialEq)]
+#[repr(C)]
+pub struct Color {
+    /// Red component
+    pub r: f32,
+    /// Green component
+    pub g: f32,
+    /// Blue component
+    pub b: f32,
+    /// Alpha component
+    pub a: f32,
+}
+
+#[allow(dead_code)]
+impl Color {
+    // Primary and secondary colors
+    /// Transparent color: rgba(0, 0, 0, 0)
+    pub const TRANSPARENT: Color = Color::new(0.0, 0.0, 0.0, 0.0);
+    /// White color: rgba(255, 255, 255, 1)
+    pub const WHITE: Color = Color::new(1.0, 1.0, 1.0, 1.0);
+    /// Black color: rgba(0, 0, 0, 1)
+    pub const BLACK: Color = Color::new(0.0, 0.0, 0.0, 1.0);
+    /// Red color: rgba(255, 0, 0, 1)
+    pub const RED: Color = Color::new(1.0, 0.0, 0.0, 1.0);
+    /// Green color: rgba(0, 255, 0, 1)
+    pub const GREEN: Color = Color::new(0.0, 1.0, 0.0, 1.0);
+    /// Blue color: rgba(0, 0, 255, 1)
+    pub const BLUE: Color = Color::new(0.0, 0.0, 1.0, 1.0);
+    /// Yellow color: rgba(255, 255, 0, 1)
+    pub const YELLOW: Color = Color::new(1.0, 1.0, 0.0, 1.0);
+    /// Magenta color: rgba(255, 0, 255, 1)
+    pub const MAGENTA: Color = Color::new(1.0, 0.0, 1.0, 1.0);
+    /// Cyan color: rgba(0, 255, 255, 1)
+    pub const CYAN: Color = Color::new(0.0, 1.0, 1.0, 1.0);
+
+    /// Builds a new color from its components
+    pub const fn new(r: f32, g: f32, b: f32, a: f32) -> Color {
+        Color { r, g, b, a }
+    }
 }

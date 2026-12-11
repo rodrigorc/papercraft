@@ -1,0 +1,10 @@
+[package]
+name = "easy-opengl"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cgmath = "0.18"
+glow = "0.17"
+log = "0.4"
+smallvec = "1.13"

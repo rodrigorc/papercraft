@@ -1,23 +1,13 @@
 use anyhow::{Context, Result};
 use cancel_rw::{Cancellable, CancellationGuard, CancellationToken};
 use cgmath::{Deg, Rad, Vector3, prelude::*};
-use easy_imgui_window::{
-    EventLoopExt,
-    easy_imgui::{
-        self as imgui, Color, ColorEditFlags, MouseButton, Vector2, id, lbl, lbl_id, vec2,
-    },
-    easy_imgui_renderer::{
-        easy_imgui_opengl::{
-            self as glr, BinderDrawFramebuffer, BinderFramebuffer, BinderReadFramebuffer,
-            BinderRenderbuffer, GlContext, Rgba,
-        },
-        glow::{self, HasContext},
-    },
-    winit,
+use easy_opengl::{
+    self as glr, BinderDrawFramebuffer, BinderFramebuffer, BinderReadFramebuffer,
+    BinderRenderbuffer, GlContext, Rgba,
+    glow::{self, HasContext},
 };
 use egui::{AtomExt, Sense, Widget, epaint};
-use fxhash::FxHashMap;
-use image::{EncodableLayout, GenericImage, GenericImageView, Pixel};
+use image::Pixel;
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -25,33 +15,23 @@ use std::{
     time::Instant,
 };
 use tr::tr;
-use winit::{event::WindowEvent, event_loop::EventLoop};
-
-type Ui = imgui::Ui<Box<GlobalContext>>;
 
 static MULTISAMPLES: &[i32] = &[16, 8, 4, 2];
 
 mod config;
-mod egui_filechooser;
 mod paper;
 mod printable;
 mod semaphore;
 mod ttf_subset;
+mod ui;
 mod util_3d;
 mod util_gl;
-
-use egui_filechooser as filechooser;
-
-mod ui;
 use ui::*;
 
 mod version;
 use version::Version;
 
-static LOGO_IMG: LazyLock<image::RgbaImage> =
-    LazyLock::new(|| load_image_from_memory(include_bytes!("papercraft.png"), true).unwrap());
-static ICONS_IMG: LazyLock<image::RgbaImage> =
-    LazyLock::new(|| load_image_from_memory(include_bytes!("icons.png"), true).unwrap());
+use egui_filechooser as filechooser;
 
 const MPLUS_TTF: &[u8] = include_bytes!("MPLUS1p-Regular.ttf");
 const FONT_SIZE: f32 = 3.0;
@@ -63,7 +43,7 @@ use paper::{
     EdgeIdPosition, FlapStyle, FoldStyle, IslandKey, PaperOptions, Papercraft,
     formats::{export_model_file, import_model_file},
 };
-use util_3d::{Matrix3, Point2};
+use util_3d::{Color, Matrix3, Point2, Vector2, vec2};
 use util_gl::{UniformQuad, Uniforms2D, Uniforms2DDash, Uniforms3D, Uniforms3DLine};
 
 use clap::Parser;
@@ -118,50 +98,38 @@ fn main() {
 
     let cli = Cli::parse();
 
-    if false {
-        let event_loop = EventLoop::with_user_event().build().unwrap();
+    let (logo_img, logo_image) =
+        load_image_from_memory_egui(include_bytes!("papercraft.png")).unwrap();
+    let (icons_img, _) = load_image_from_memory_egui(include_bytes!("icons.png")).unwrap();
 
-        let data = AppData { cli, config };
-        let mut main = easy_imgui_window::AppHandler::<Box<GlobalContext>>::new(&event_loop, data);
-        let icon = winit::window::Icon::from_rgba(
-            LOGO_IMG.as_bytes().to_owned(),
-            LOGO_IMG.width(),
-            LOGO_IMG.height(),
+    let width = logo_image.width();
+    let height = logo_image.height();
+    let icon = egui::IconData {
+        rgba: logo_image.into_raw(),
+        width,
+        height,
+    };
+
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_icon(icon),
+        ..eframe::NativeOptions::default()
+    };
+
+    let maybe_fatal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        eframe::run_native(
+            "Papercraft",
+            native_options,
+            Box::new(|cc| Ok(create_egui_app(cli, config, logo_img, icons_img, cc))),
         )
         .unwrap();
-        let attrs = main.attributes();
-        attrs.window_icon = Some(icon);
-        attrs.title = tr!("Papercraft");
-
-        let maybe_fatal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            event_loop.run_app(&mut main).unwrap();
-        }));
-        // If it crashes try to save a backup
-        if let Err(e) = maybe_fatal {
-            CTX.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
-            if let Some(ctx) = &main.app() {
-                ctx.save_backup_on_panic();
-            }
-            std::panic::resume_unwind(e);
-        }
-    } else {
-        let native_options = eframe::NativeOptions::default();
-        let maybe_fatal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            eframe::run_native(
-                "Papercraft",
-                native_options,
-                Box::new(|cc| Ok(create_egui_app(cli, config, cc))),
-            )
-            .unwrap();
-        }));
-        // If it crashes try to save a backup
-        if let Err(e) = maybe_fatal {
-            CTX.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
-            //if let Some(ctx) = &main.app() {
-            //    ctx.save_backup_on_panic();
-            //}
-            std::panic::resume_unwind(e);
-        }
+    }));
+    // If it crashes try to save a backup
+    if let Err(e) = maybe_fatal {
+        CTX.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+        //if let Some(ctx) = &main.app() {
+        //    ctx.save_backup_on_panic();
+        //}
+        std::panic::resume_unwind(e);
     }
 }
 
@@ -170,16 +138,13 @@ enum MainLoopEvent {
     Crash,
 }
 
-struct AppData {
-    cli: Cli,
-    config: config::Config,
-}
-
 static CTX: AtomicPtr<GlobalContext> = AtomicPtr::new(std::ptr::null_mut());
 
 fn create_egui_app(
     cli: Cli,
     config: config::Config,
+    logo_img: egui::ImageData,
+    icons_img: egui::ImageData,
     cc: &eframe::CreationContext<'_>,
 ) -> Box<GlobalContext> {
     let mut fonts = egui::FontDefinitions::default();
@@ -240,14 +205,14 @@ fn create_egui_app(
         _ => None,
     };
 
-    let icons_img = load_image_from_memory_egui(include_bytes!("icons.png")).unwrap();
     let icons_tex = cc
         .egui_ctx
         .load_texture("icons", icons_img, egui::TextureOptions::default());
-    let logo_img = load_image_from_memory_egui(include_bytes!("papercraft.png")).unwrap();
+
     let logo_tex = cc
         .egui_ctx
         .load_texture("logo", logo_img, egui::TextureOptions::default());
+
     let (idle_tx, idle_rx) = std::sync::mpsc::channel();
 
     let last_path = if let Some(file_op) = &cmd_file_action {
@@ -269,13 +234,6 @@ fn create_egui_app(
         gl_fixs,
         gl_model,
         gl_view,
-        font_default: imgui::FontId::default(),
-        font_default_size: 1.0,
-        font_big_size: 1.0,
-        font_small_size: 1.0,
-        font_render_size: 1.0,
-        icons_rect: [imgui::CustomRectIndex::default(); 3],
-        logo_rect: imgui::CustomRectIndex::default(),
         icons_tex,
         logo_tex,
         idle_rx,
@@ -295,7 +253,6 @@ fn create_egui_app(
         about_visible: false,
         current_version: Version::new(env!("CARGO_PKG_VERSION")),
         check_version_status: CheckVersionStatus::Idle,
-        option_button_height: 0.0,
         file_dialog: None,
         filechooser_atlas: filechooser::build_custom_atlas(&cc.egui_ctx),
         file_operation: cmd_file_action,
@@ -306,166 +263,8 @@ fn create_egui_app(
         confirmable_action: None,
         quit_requested: None,
         title: String::new(),
-        textures_to_delete: Vec::new(),
     };
     Box::new(ctx)
-    //ctx.build_fonts(imgui.io_mut().font_atlas_mut());
-}
-
-#[allow(unreachable_code, unused_variables)]
-impl easy_imgui_window::Application for Box<GlobalContext> {
-    type UserEvent = MainLoopEvent;
-    type Data = AppData;
-
-    fn new(args: easy_imgui_window::Args<Self>) -> Box<GlobalContext> {
-        let local_proxy = args.local_proxy();
-        let easy_imgui_window::Args {
-            window,
-            data: AppData { cli, config },
-            event_proxy,
-            ..
-        } = args;
-
-        window.main_window().window().set_ime_allowed(true);
-        let renderer = window.renderer();
-        renderer.set_background_color(Some(Color::BLACK));
-        let gl = renderer.gl_context().clone();
-        let imgui = renderer.imgui();
-        imgui.io_mut().set_allow_user_scaling(true);
-        imgui.io_mut().nav_enable_keyboard(true);
-
-        // Initialize papercraft status
-        let mut data = PapercraftContext::new(Papercraft::empty());
-        let cmd_file_action = match cli {
-            Cli {
-                name: Some(name),
-                read_only: false,
-                ..
-            } => Some(FileOperation::new(FileAction::ImportModel, name.clone())),
-            Cli {
-                name: Some(name),
-                read_only: true,
-                ..
-            } => {
-                // This will be rewritten when/if the file is loaded, but setting it here avoids a UI flicker
-                data.ui.mode = MouseMode::ReadOnly;
-                Some(FileOperation::new(
-                    FileAction::OpenCraftReadOnly,
-                    name.clone(),
-                ))
-            }
-            _ => None,
-        };
-
-        let last_path = if let Some(file_op) = &cmd_file_action {
-            file_op
-                .file_name
-                .parent()
-                .map(|p| p.to_owned())
-                .unwrap_or_default()
-        } else {
-            PathBuf::new()
-        };
-
-        let gl_model = GlModel::new(data.papercraft(), &gl).unwrap();
-        let gl_view = GlView::new(data.papercraft(), &gl_model, &gl).unwrap();
-        let gl_fixs = Arc::new(build_gl_fixs(gl).unwrap());
-
-        todo!();
-        let ctx = GlobalContext {
-            config: config.clone(),
-            gl_fixs,
-            gl_model,
-            gl_view,
-            font_default: imgui::FontId::default(),
-            font_default_size: 1.0,
-            font_big_size: 1.0,
-            font_small_size: 1.0,
-            font_render_size: 1.0,
-            icons_rect: [imgui::CustomRectIndex::default(); 3],
-            logo_rect: imgui::CustomRectIndex::default(),
-            icons_tex: todo!(),
-            logo_tex: todo!(),
-            idle_rx: todo!(),
-            idle_tx: todo!(),
-            data,
-            file_name: None,
-            rebuild: RebuildFlags::all(),
-            sz_scene: vec2(1.0, 1.0),
-            sz_paper: vec2(1.0, 1.0),
-            scene_ui_status: Canvas3dStatus::default(),
-            paper_ui_status: Canvas3dStatus::default(),
-            config_opened: None,
-            // Apply the configuration as soon as possible
-            config_applied: Some(config.clone()),
-            options_opened: None,
-            options_applied: None,
-            about_visible: false,
-            current_version: Version::new(env!("CARGO_PKG_VERSION")),
-            check_version_status: CheckVersionStatus::Idle,
-            option_button_height: 0.0,
-            file_dialog: None,
-            filechooser_atlas: filechooser::CustomAtlas::default(),
-            file_operation: cmd_file_action,
-            last_path,
-            last_export: PathBuf::new(),
-            last_export_filter: None,
-            error_message: None,
-            confirmable_action: None,
-            quit_requested: None,
-            title: String::new(),
-            textures_to_delete: Vec::new(),
-        };
-        let mut ctx = Box::new(ctx);
-        ctx.build_fonts(imgui.io_mut().font_atlas_mut());
-
-        // SAFETY: This code will only be run once, and the ctx is in a box,
-        // so it will not be moved around memory.
-        // Using the pointer will still be technical UB, probably, but hopefully
-        // we'll never need it.
-        unsafe {
-            CTX.store(&raw mut *ctx, std::sync::atomic::Ordering::Release);
-            install_crash_backup(event_proxy.clone());
-        }
-        ctx
-    }
-    fn window_event(
-        &mut self,
-        args: easy_imgui_window::Args<Self>,
-        _event: WindowEvent,
-        res: easy_imgui_window::EventResult,
-    ) {
-        let easy_imgui_window::Args {
-            window, event_loop, ..
-        } = args;
-
-        self.textures_to_delete.clear();
-
-        if let Some(new_title) = self.updated_title() {
-            window.main_window().window().set_title(new_title);
-        }
-        let imgui = window.imgui();
-
-        if res.window_closed && self.quit_requested.is_none() {
-            self.quit_requested = Some(self.check_modified());
-            window.ping_user_input();
-        }
-        if self.quit_requested == Some(WithConfirm::Confirmed) {
-            event_loop.exit();
-        }
-    }
-
-    fn user_event(&mut self, _args: easy_imgui_window::Args<Self>, ev: MainLoopEvent) {
-        match ev {
-            MainLoopEvent::Crash => {
-                //Fatal signal: it is about to be aborted, just stop whatever it is doing and
-                //let the crash handler do its job.
-                loop {
-                    std::thread::park();
-                }
-            }
-        }
-    }
 }
 
 fn build_gl_fixs(gl: GlContext) -> Result<GlFixedObjects> {
@@ -654,42 +453,11 @@ struct ConfirmableAction {
     action: MenuAction,
 }
 
-struct FontGlyphInvMap {
-    custom: u16,
-    map: FxHashMap<ttf_subset::GlyphId, u16>,
-}
-
-impl Default for FontGlyphInvMap {
-    fn default() -> Self {
-        FontGlyphInvMap {
-            custom: 0xe000,
-            map: FxHashMap::default(),
-        }
-    }
-}
-impl FontGlyphInvMap {
-    fn unmap_glyph(&mut self, glyph_id: ttf_subset::GlyphId) -> u16 {
-        let entry = self.map.entry(glyph_id);
-        *entry.or_insert_with(|| {
-            let c = self.custom;
-            self.custom += 1;
-            c
-        })
-    }
-}
-
 struct GlobalContext {
     config: config::Config,
     gl_fixs: Arc<GlFixedObjects>,
     gl_model: GlModel,
     gl_view: GlView,
-    font_default: imgui::FontId,
-    font_default_size: f32,
-    font_big_size: f32,
-    font_small_size: f32,
-    font_render_size: f32,
-    icons_rect: [imgui::CustomRectIndex; 3],
-    logo_rect: imgui::CustomRectIndex,
     icons_tex: egui::TextureHandle,
     logo_tex: egui::TextureHandle,
     idle_tx: std::sync::mpsc::Sender<Box<dyn FnOnce(&egui::Context, &mut GlobalContext) + Send>>,
@@ -707,7 +475,6 @@ struct GlobalContext {
     // the .1 is true if the Options was accepted,
     // false, when doing an "Undo".
     options_applied: Option<(Box<PaperOptions>, bool)>,
-    option_button_height: f32,
     about_visible: bool,
     current_version: Version,
     check_version_status: CheckVersionStatus,
@@ -721,8 +488,6 @@ struct GlobalContext {
     confirmable_action: Option<ConfirmableAction>,
     quit_requested: Option<WithConfirm>,
     title: String,
-    // If a texture is added to a window-list, but then deleted, it should be kept alive until after the render.
-    textures_to_delete: Vec<glr::Texture>,
 }
 
 struct FileDialog {
@@ -749,16 +514,20 @@ impl FileDialog {
     }
 }
 
-impl filechooser::PreviewBuilder for &Option<(egui::TextureHandle, egui::Vec2)> {
+// Newtype for the trait below
+struct CraftPreviewBuilder<'a>(&'a Option<(egui::TextureHandle, egui::Vec2)>);
+
+impl filechooser::PreviewBuilder for CraftPreviewBuilder<'_> {
+    //&Option<(egui::TextureHandle, egui::Vec2)> {
     fn width(&self) -> f32 {
-        match self {
+        match self.0 {
             Some(_) => 256.0,
             None => 0.0,
         }
     }
 
     fn do_ui(&mut self, ui: &mut egui::Ui, _chooser: &filechooser::FileChooser) {
-        let Some((tex, _)) = self.as_ref() else {
+        let Some((tex, _)) = self.0.as_ref() else {
             return;
         };
         let ui_rect = ui.available_rect_before_wrap();
@@ -851,729 +620,11 @@ impl GlobalContext {
         };
     }
 
-    fn build_ui(&mut self, ui: &Ui) -> Option<MenuAction> {
-        // TOOLBAR
-        // SCENE / PAPER
-        // STATUS
-
-        self.build_options_dialog(ui);
-
-        None
-    }
-
-    fn build_options_dialog(&mut self, ui: &Ui) {
-        let Some(options) = self.options_opened.take() else {
-            return;
-        };
-        let modifiable = self.modifiable();
-        let mut options_opened = true;
-        ui.set_next_window_size(
-            if modifiable {
-                vec2(650.0, 400.0)
-            } else {
-                vec2(300.0, 100.0)
-            },
-            imgui::Cond::Once,
-        );
-        ui.window_config(lbl_id(tr!("Document properties"), "options"))
-            .open(&mut options_opened)
-            .flags(imgui::WindowFlags::NoScrollbar)
-            .with_always(|opened| {
-                if opened {
-                    if modifiable {
-                        let (keep_opened, apply) =
-                            self.build_full_options_inner_dialog(ui, options);
-                        self.options_opened = keep_opened;
-                        if let Some(apply_options) = apply {
-                            // Don't apply the options immediately because we are in the middle of a render,
-                            // and that could cause inconsistencies
-                            self.options_applied = Some((Box::new(apply_options), true));
-                        }
-                    } else {
-                        self.options_opened = Some(options);
-                    }
-                } else {
-                    self.options_opened = Some(options);
-                }
-            });
-
-        // If the window was closed with the X
-        if !options_opened {
-            self.options_opened = None;
-        }
-    }
-
-    fn build_full_options_inner_dialog(
-        &mut self,
-        ui: &Ui,
-        mut options: PaperOptions,
-    ) -> (Option<PaperOptions>, Option<PaperOptions>) {
-        let size = Vector2::from(ui.get_content_region_avail());
-        let font_sz = ui.get_font_size();
-        ui.child_config(lbl("options"))
-            .size(vec2(size.x, -self.option_button_height))
-            .window_flags(imgui::WindowFlags::HorizontalScrollbar)
-            .with(|| {
-                ui.tree_node_config(lbl_id(tr!("Model"), "model"))
-                    .flags(imgui::TreeNodeFlags::Framed)
-                    .with(|| {
-                        // Model scale and size
-                        build_length(
-                            ui,
-                            &mut options.scale,
-                            &tr!("Scale"),
-                            "",
-                            0.0,
-                            font_sz * 3.0,
-                            "scale",
-                        );
-
-                        let bbox = self.data.papercraft().model().bounding_box();
-                        let unscaled_size = bbox.1 - bbox.0;
-                        let Vector3 {
-                            x: mut size_x,
-                            y: mut size_y,
-                            z: mut size_z,
-                        } = unscaled_size * options.scale;
-
-                        ui.same_line_ex(imgui::SameLine::Spacing(font_sz * 3.0));
-
-                        ui.text(&tr!("Real size (mm)"));
-                        ui.same_line();
-
-                        ui.set_next_item_width(font_sz * 3.0);
-                        ui.with_disabled(unscaled_size.x == 0.0, || {
-                            if ui
-                                .input_float_config(lbl_id("", "size_x"), &mut size_x)
-                                .display_format(imgui::FloatFormat::F(0))
-                                .build()
-                            {
-                                if size_x > 0.0 {
-                                    options.scale = size_x / unscaled_size.x;
-                                }
-                            }
-                        });
-
-                        ui.same_line_ex(imgui::SameLine::Spacing(0.0));
-                        ui.text("×");
-                        ui.same_line_ex(imgui::SameLine::Spacing(0.0));
-
-                        ui.set_next_item_width(font_sz * 3.0);
-                        ui.with_disabled(unscaled_size.y == 0.0, || {
-                            if ui
-                                .input_float_config(lbl_id("", "size_y"), &mut size_y)
-                                .display_format(imgui::FloatFormat::F(0))
-                                .build()
-                            {
-                                if size_y > 0.0 {
-                                    options.scale = size_y / unscaled_size.y;
-                                }
-                            }
-                        });
-
-                        ui.same_line_ex(imgui::SameLine::Spacing(0.0));
-                        ui.text("×");
-                        ui.same_line_ex(imgui::SameLine::Spacing(0.0));
-
-                        ui.set_next_item_width(font_sz * 3.0);
-                        ui.with_disabled(unscaled_size.z == 0.0, || {
-                            if ui
-                                .input_float_config(lbl_id("", "size_z"), &mut size_z)
-                                .display_format(imgui::FloatFormat::F(0))
-                                .build()
-                            {
-                                if size_z > 0.0 {
-                                    options.scale = size_z / unscaled_size.z;
-                                }
-                            }
-                        });
-
-                        // Fix the scale to a sane value
-                        options.scale = options.scale.max(0.0);
-
-                        // Texture options
-                        ui.with_disabled(!self.data.papercraft().model().has_textures(), || {
-                            ui.checkbox(lbl_id(tr!("Textured"), "textured"), &mut options.texture);
-                            ui.same_line_ex(imgui::SameLine::Spacing(font_sz * 3.0));
-                            ui.checkbox(
-                                lbl_id(tr!("Texture filter"), "tex_filter"),
-                                &mut options.tex_filter,
-                            );
-                        });
-
-                        ui.tree_node_config(lbl_id(tr!("Flaps"), "flaps")).with(|| {
-                            static FLAP_STYLES: &[FlapStyle] = &[
-                                FlapStyle::Textured,
-                                FlapStyle::HalfTextured,
-                                FlapStyle::White,
-                                FlapStyle::None,
-                            ];
-                            fn fmt_flap_style(s: FlapStyle) -> String {
-                                match s {
-                                    FlapStyle::Textured => tr!("FlapStyle" => "Textured"),
-                                    FlapStyle::HalfTextured => tr!("FlapStyle" => "Half textured"),
-                                    FlapStyle::White => tr!("FlapStyle" => "White"),
-                                    FlapStyle::None => tr!("FlapStyle" => "None"),
-                                }
-                            }
-
-                            ui.align_text_to_frame_padding();
-                            ui.text(&tr!("Style"));
-                            ui.same_line();
-                            ui.set_next_item_width(font_sz * 8.0);
-                            ui.combo(
-                                lbl_id("", "style"),
-                                FLAP_STYLES.iter().copied(),
-                                fmt_flap_style,
-                                &mut options.flap_style,
-                            );
-
-                            ui.same_line_ex(imgui::SameLine::Spacing(font_sz * 2.0));
-
-                            ui.align_text_to_frame_padding();
-                            ui.text(&tr!("Shadow"));
-                            ui.same_line();
-                            ui.set_next_item_width(font_sz * 4.0);
-                            ui.slider_float_config(
-                                lbl_id("", "shadow"),
-                                &mut options.shadow_flap_alpha,
-                            )
-                            .range(0.0, 1.0)
-                            .display_format(imgui::FloatFormat::F(2))
-                            .build();
-
-                            ui.same_line_ex(imgui::SameLine::Spacing(font_sz * 2.0));
-
-                            ui.checkbox(
-                                lbl_id(tr!("Double flap"), "doubleflap"),
-                                &mut options.flap_double,
-                            );
-
-                            build_length(
-                                ui,
-                                &mut options.flap_width,
-                                &tr!("Width"),
-                                &tr!("mm"),
-                                0.0,
-                                font_sz * 3.0,
-                                "width",
-                            );
-                            options.flap_width = options.flap_width.max(0.0);
-
-                            ui.same_line_ex(imgui::SameLine::OffsetFromStart(
-                                font_sz * (12.0 + 1.5),
-                            ));
-
-                            build_length(
-                                ui,
-                                &mut options.flap_angle,
-                                &tr!("Angle"),
-                                &tr!("deg"),
-                                0.0,
-                                font_sz * 3.0,
-                                "angle",
-                            );
-                            options.flap_angle = options.flap_angle.clamp(0.0, 180.0);
-                        });
-                        ui.tree_node_config(lbl_id(tr!("Folds"), "folds")).with(|| {
-                            ui.with_disabled(matches!(options.fold_style, FoldStyle::None), || {
-                                // These don't use LineConfig in Options for historic reasons.
-                                let mut fold_line = LineConfig {
-                                    thick: options.fold_line_width,
-                                    color: options.fold_line_color.0,
-                                };
-                                build_line_config(
-                                    ui,
-                                    &mut fold_line,
-                                    &tr!("Line"),
-                                    &tr!("mm"),
-                                    font_sz * 4.0,
-                                    font_sz * 3.0,
-                                    "color",
-                                );
-                                options.fold_line_width = fold_line.thick.max(0.0);
-                                options.fold_line_color.0 = fold_line.color;
-
-                                ui.align_text_to_frame_padding();
-                                ui.text(&tr!("Patterns:"));
-                                ui.same_line();
-                                ui.text_disabled("(?)");
-                                ui.with_item_tooltip(|| {
-                                    ui.with_push(imgui::TextWrapPos(font_sz * 20.0), || {
-                                        ui.text(&tr!("Patterns are written as a list of numbers, each a length in millimeters (with 0.1 mm precision) representing the lengths of \"dash-space-dash-space\"."));
-                                    });
-                                });
-                                ui.same_line();
-                                ui.text(&tr!("Mountains"));
-                                ui.same_line();
-                                ui.set_next_item_width(font_sz * 8.0);
-                                let mut mpat = options.fold_pattern_mountain.to_string();
-                                if ui.input_text_config(lbl_id("", "mountain_pattern"), &mut mpat)
-                                    .build()
-                                {
-                                    if let Ok(dash) = mpat.parse() {
-                                        options.fold_pattern_mountain = dash;
-                                    }
-                                }
-                                ui.same_line();
-                                ui.text(&tr!("Valleys"));
-                                ui.same_line();
-                                ui.set_next_item_width(font_sz * 8.0);
-                                let mut mpat = options.fold_pattern_valley.to_string();
-                                if ui.input_text_config(lbl_id("", "valley_pattern"), &mut mpat)
-                                    .build()
-                                {
-                                    if let Ok(dash) = mpat.parse() {
-                                        options.fold_pattern_valley = dash;
-                                    }
-                                }
-                            });
-
-                            build_length(
-                                ui,
-                                &mut options.hidden_line_angle,
-                                &tr!("Hidden fold angle"),
-                                &tr!("deg"),
-                                0.0,
-                                font_sz * 3.0,
-                                "hiddenangle",
-                            );
-                            options.hidden_line_angle = options.hidden_line_angle.clamp(0.0, 180.0);
-                        });
-                    });
-                ui.tree_node_config(lbl_id(tr!("Layout"), "layout"))
-                    .flags(imgui::TreeNodeFlags::Framed)
-                    .with(|| {
-                        let mut i = options.pages as _;
-                        ui.align_text_to_frame_padding();
-                        ui.text(&tr!("Pages"));
-                        ui.same_line();
-                        ui.set_next_item_width(font_sz * 5.5);
-                        ui.input_int_config(lbl_id("", "pages"), &mut i).build();
-                        options.pages = i.clamp(1, 1000) as _;
-
-                        ui.same_line_ex(imgui::SameLine::Spacing(font_sz * 1.5));
-
-                        let mut i = options.page_cols as _;
-                        ui.align_text_to_frame_padding();
-                        ui.text(&tr!("Columns"));
-                        ui.same_line();
-                        ui.set_next_item_width(font_sz * 5.5);
-                        ui.input_int_config(lbl_id("", "cols"), &mut i).build();
-                        options.page_cols = i.clamp(1, 1000) as _;
-
-                        ui.set_next_item_width(font_sz * 11.0);
-                        ui.checkbox(
-                            lbl_id(tr!("Print Papercraft signature"), "signature"),
-                            &mut options.show_self_promotion,
-                        );
-
-                        ui.same_line_ex(imgui::SameLine::Spacing(font_sz * 3.0));
-                        ui.set_next_item_width(font_sz * 11.0);
-                        ui.checkbox(
-                            lbl_id(tr!("Print page number"), "page_num"),
-                            &mut options.show_page_number,
-                        );
-
-                        static EDGE_ID_POSITIONS: &[EdgeIdPosition] = &[
-                            EdgeIdPosition::None,
-                            EdgeIdPosition::Outside,
-                            EdgeIdPosition::Inside,
-                        ];
-                        fn fmt_edge_id_position(s: EdgeIdPosition) -> String {
-                            match s {
-                                EdgeIdPosition::None => tr!("EdgeIdPos" => "None"),
-                                EdgeIdPosition::Outside => tr!("EdgeIdPos" => "Outside"),
-                                EdgeIdPosition::Inside => tr!("EdgeIdPos" => "Inside"),
-                            }
-                        }
-                        ui.align_text_to_frame_padding();
-                        ui.text(&tr!("Edge id position"));
-                        ui.same_line();
-                        ui.set_next_item_width(font_sz * 6.0);
-                        ui.combo(
-                            lbl_id("", "edge_id_pos"),
-                            EDGE_ID_POSITIONS.iter().copied(),
-                            fmt_edge_id_position,
-                            &mut options.edge_id_position,
-                        );
-
-                        ui.same_line_ex(imgui::SameLine::Spacing(font_sz * 1.5));
-
-                        ui.with_disabled(options.edge_id_position == EdgeIdPosition::None, || {
-                            build_length(
-                                ui,
-                                &mut options.edge_id_font_size,
-                                &tr!("Edge id font size"),
-                                &tr!("pt"),
-                                0.0,
-                                font_sz * 3.0,
-                                "edgefont",
-                            );
-                            options.edge_id_font_size = options.edge_id_font_size.clamp(1.0, 72.0);
-                        });
-
-                        ui.checkbox(
-                            lbl_id(tr!("Piece names only"), "only_islands"),
-                            &mut options.island_name_only,
-                        );
-                    });
-                ui.tree_node_config(lbl_id(tr!("Paper size"), "papersize"))
-                    .flags(imgui::TreeNodeFlags::Framed)
-                    .with(|| {
-                        build_length(
-                            ui,
-                            &mut options.page_size.0,
-                            &tr!("Width"),
-                            &tr!("mm"),
-                            0.0,
-                            font_sz * 3.0,
-                            "width",
-                        );
-                        options.page_size.0 = options.page_size.0.max(1.0);
-                        ui.same_line_ex(imgui::SameLine::Spacing(font_sz * 1.5));
-                        build_length(
-                            ui,
-                            &mut options.page_size.1,
-                            &tr!("Height"),
-                            &tr!("mm"),
-                            0.0,
-                            font_sz * 3.0,
-                            "height",
-                        );
-                        options.page_size.1 = options.page_size.1.max(1.0);
-                        ui.same_line_ex(imgui::SameLine::Spacing(font_sz * 1.5));
-                        let mut resolution = options.resolution as f32;
-                        build_length(
-                            ui,
-                            &mut resolution,
-                            &tr!("Resolution"),
-                            &tr!("dpi"),
-                            0.0,
-                            font_sz * 3.0,
-                            "dpi",
-                        );
-                        options.resolution = (resolution as u32).max(1);
-
-                        struct PaperSize {
-                            name: &'static str,
-                            size: Vector2,
-                        }
-
-                        static PAPER_SIZES: &[PaperSize] = &[
-                            PaperSize {
-                                name: "A4",
-                                size: vec2(210.0, 297.0),
-                            },
-                            PaperSize {
-                                name: "A3",
-                                size: vec2(297.0, 420.0),
-                            },
-                            PaperSize {
-                                name: "Letter",
-                                size: vec2(215.9, 279.4),
-                            },
-                            PaperSize {
-                                name: "Legal",
-                                size: vec2(215.9, 355.6),
-                            },
-                        ];
-
-                        let portrait = options.page_size.1 >= options.page_size.0;
-                        let paper_size = vec2(options.page_size.0, options.page_size.1);
-                        let paper_size = PAPER_SIZES.iter().find(|s| {
-                            s.size == paper_size || s.size == vec2(paper_size.y, paper_size.x)
-                        });
-                        ui.set_next_item_width(font_sz * 8.0);
-                        ui.combo_config(lbl_id("", "Paper"))
-                            .preview_value_opt(paper_size.map(|p| p.name))
-                            .with(|| {
-                                for op in PAPER_SIZES {
-                                    if ui
-                                        .selectable_config(lbl(op.name))
-                                        .selected(paper_size.is_some_and(|p| std::ptr::eq(p, op)))
-                                        .build()
-                                    {
-                                        options.page_size = (op.size.x, op.size.y);
-                                        if !portrait {
-                                            std::mem::swap(
-                                                &mut options.page_size.0,
-                                                &mut options.page_size.1,
-                                            );
-                                        }
-                                    }
-                                }
-                            });
-                        let mut new_portrait = portrait;
-                        if ui
-                            .radio_button_config(lbl_id(tr!("Portrait"), "portrait"), portrait)
-                            .build()
-                        {
-                            new_portrait = true;
-                        }
-                        if ui
-                            .radio_button_config(lbl_id(tr!("Landscape"), "landscape"), !portrait)
-                            .build()
-                        {
-                            new_portrait = false;
-                        }
-                        if portrait != new_portrait {
-                            std::mem::swap(&mut options.page_size.0, &mut options.page_size.1);
-                        }
-                    });
-
-                ui.tree_node_config(lbl_id(tr!("User interface"), "ui"))
-                    .flags(imgui::TreeNodeFlags::Framed)
-                    .with(|| {
-                        ui.child_config(lbl_id("", "w3d"))
-                            .size(vec2(290.0, 0.0))
-                            .child_flags(imgui::ChildFlags::AutoResizeY)
-                            .window_flags(imgui::WindowFlags::NoScrollbar)
-                            .with(|| {
-                                ui.tree_node_config(lbl_id(tr!("3D view"), "3d"))
-                                    .flags(
-                                        imgui::TreeNodeFlags::SpanFullWidth
-                                            | imgui::TreeNodeFlags::DefaultOpen,
-                                    )
-                                    .with(|| {
-                                        build_color(
-                                            ui,
-                                            &mut options.scene_bg_color.0,
-                                            &tr!("Background"),
-                                            font_sz * 6.0,
-                                            "bg",
-                                            ColorEditFlags::NoAlpha,
-                                        );
-                                        build_line_config(
-                                            ui,
-                                            &mut options.line3d_normal,
-                                            &tr!("Folds"),
-                                            &tr!("px"),
-                                            font_sz * 6.0,
-                                            font_sz * 3.0,
-                                            "normal",
-                                        );
-                                        build_line_config(
-                                            ui,
-                                            &mut options.line3d_rim,
-                                            &tr!("Rims"),
-                                            &tr!("px"),
-                                            font_sz * 6.0,
-                                            font_sz * 3.0,
-                                            "rim",
-                                        );
-                                        build_line_config(
-                                            ui,
-                                            &mut options.line3d_rim_tab,
-                                            &tr!("Rims with tab"),
-                                            &tr!("px"),
-                                            font_sz * 6.0,
-                                            font_sz * 3.0,
-                                            "rimtab",
-                                        );
-                                        build_line_config(
-                                            ui,
-                                            &mut options.line3d_cut,
-                                            &tr!("Cuts"),
-                                            &tr!("px"),
-                                            font_sz * 6.0,
-                                            font_sz * 3.0,
-                                            "cut",
-                                        );
-                                    });
-                            });
-
-                        ui.same_line();
-
-                        ui.child_config(lbl_id("", "wpaper"))
-                            .size(vec2(290.0, 0.0))
-                            .child_flags(imgui::ChildFlags::AutoResizeY)
-                            .window_flags(imgui::WindowFlags::NoScrollbar)
-                            .with(|| {
-                                ui.tree_node_config(lbl_id(tr!("Paper view"), "paper"))
-                                    .flags(
-                                        imgui::TreeNodeFlags::SpanFullWidth
-                                            | imgui::TreeNodeFlags::DefaultOpen,
-                                    )
-                                    .with(|| {
-                                        build_color(
-                                            ui,
-                                            &mut options.paper_bg_color.0,
-                                            &tr!("Background"),
-                                            font_sz * 6.0,
-                                            "bg",
-                                            ColorEditFlags::NoAlpha,
-                                        );
-                                        build_color(
-                                            ui,
-                                            &mut options.paper_color.0,
-                                            &tr!("Paper"),
-                                            font_sz * 6.0,
-                                            "paper",
-                                            ColorEditFlags::NoAlpha,
-                                        );
-                                        build_color(
-                                            ui,
-                                            &mut options.paper_highlight_color.0,
-                                            &tr!("Highlight"),
-                                            font_sz * 6.0,
-                                            "paper_hl",
-                                            ColorEditFlags::empty(),
-                                        );
-
-                                        ui.align_text_to_frame_padding();
-                                        ui.text(&tr!("Margins"));
-                                        ui.with_push(imgui::Indent(1.0 * font_sz), || {
-                                            build_length(
-                                                ui,
-                                                &mut options.margin.0,
-                                                &tr!("top"),
-                                                &tr!("mm"),
-                                                font_sz * 6.0,
-                                                font_sz * 3.0,
-                                                "top",
-                                            );
-                                            build_length(
-                                                ui,
-                                                &mut options.margin.1,
-                                                &tr!("left"),
-                                                &tr!("mm"),
-                                                font_sz * 6.0,
-                                                font_sz * 3.0,
-                                                "left",
-                                            );
-                                            build_length(
-                                                ui,
-                                                &mut options.margin.2,
-                                                &tr!("right"),
-                                                &tr!("mm"),
-                                                font_sz * 6.0,
-                                                font_sz * 3.0,
-                                                "right",
-                                            );
-                                            build_length(
-                                                ui,
-                                                &mut options.margin.3,
-                                                &tr!("bottom"),
-                                                &tr!("mm"),
-                                                font_sz * 6.0,
-                                                font_sz * 3.0,
-                                                "bottom",
-                                            );
-                                        });
-                                    });
-                            });
-
-                        if center_button(
-                            ui,
-                            tr!("Reset to UI defaults"),
-                            "default",
-                            ui.get_content_region_avail().x,
-                        ) {
-                            options.set_ui_defaults();
-                        }
-                    });
-            });
-
-        let mut options_opened = Some(options);
-        let mut apply_options = None;
-
-        let pos1 = Vector2::from(ui.get_cursor_screen_pos());
-        ui.separator();
-        if ui
-            .button_config(lbl_id(tr!("OK"), "ok"))
-            .size(vec2(100.0, 0.0))
-            .build()
-        {
-            apply_options = options_opened.take();
-        }
-        ui.same_line();
-        if ui
-            .button_config(lbl_id(tr!("Cancel"), "cancel"))
-            .size(vec2(100.0, 0.0))
-            .build()
-        {
-            options_opened = None;
-        }
-        ui.same_line();
-        if ui
-            .button_config(lbl_id(tr!("Apply"), "apply"))
-            .size(vec2(100.0, 0.0))
-            .build()
-        {
-            apply_options.clone_from(&options_opened);
-        }
-        // Compute the height of the buttons to avoid having an external scrollbar
-        let pos2 = Vector2::from(ui.get_cursor_screen_pos());
-        self.option_button_height = pos2.y - pos1.y;
-
-        (options_opened, apply_options)
-    }
-
     fn check_modified(&self) -> WithConfirm {
         if self.data.modified {
             WithConfirm::Requested
         } else {
             WithConfirm::Confirmed
-        }
-    }
-
-    fn run_menu_action(&mut self, ui: &Ui, menu_action: MenuAction) {
-        let mut open_file_dialog = false;
-
-        match menu_action {
-            MenuAction::GeneratePrintable => {
-                use std::ffi::OsStr;
-
-                let (last_path, last_file) = if self.last_export.as_os_str().is_empty() {
-                    (self.last_path.as_path(), OsStr::new(""))
-                } else {
-                    let last_path = self.last_export.parent().unwrap_or_else(|| Path::new(""));
-                    let last_file = self.last_export.file_name().unwrap_or_default();
-                    (last_path, last_file)
-                };
-                let mut chooser = filechooser::FileChooser::new();
-                let _ = chooser.set_path(last_path);
-                chooser.set_file_name(last_file);
-                chooser.add_filter(filters::pdf());
-                chooser.add_filter(filters::svg());
-                chooser.add_filter(filters::svg_multipage());
-                chooser.add_filter(filters::png());
-                chooser.add_filter(filters::all_files());
-                if let Some(f) = self.last_export_filter {
-                    chooser.set_active_filter(f);
-                }
-                /*
-                self.file_dialog = Some(FileDialog::new(
-                    chooser,
-                    tr!("Generate Printable..."),
-                    FileAction::GeneratePrintable,
-                ));
-                 */
-                open_file_dialog = true;
-            }
-            MenuAction::ToggleDocProperties { ignore_changes } => {
-                match &self.options_opened {
-                    // Open properties
-                    None => {
-                        self.options_opened = Some(self.data.papercraft().options().clone());
-                    }
-                    // Selecting the menu discards the changes, as if Cancel is pressed.
-                    // The hotkey closes the options only if nothing was changed, else you
-                    // should press Ok or Cancel.
-                    Some(op) if ignore_changes || op == self.data.papercraft().options() => {
-                        self.options_opened = None;
-                    }
-                    // keep as is
-                    _ => {}
-                }
-            }
-            _ => (),
-        }
-
-        // There are two Wait modals and two Error modals. One pair over the FileDialog, the other to be opened directly ("Save").
-        if open_file_dialog {
-            ui.open_popup(id("file_dialog_modal"));
         }
     }
 
@@ -1652,6 +703,8 @@ impl GlobalContext {
             }
         }
     }
+
+    #[must_use = "If the title changes it is reported only once"]
     fn updated_title(&mut self) -> Option<&str> {
         let new_title = self.title(true);
         if new_title == self.title {
@@ -1661,11 +714,7 @@ impl GlobalContext {
             Some(&self.title)
         }
     }
-    fn run_file_action(
-        &mut self,
-        imgui: Option<&imgui::Context>,
-        action: &FileOperation,
-    ) -> Result<()> {
+    fn run_file_action(&mut self, action: &FileOperation) -> Result<()> {
         let file_name = action.file_name.as_ref();
         match action.action {
             FileAction::OpenCraft => {
@@ -1701,7 +750,7 @@ impl GlobalContext {
             }
             FileAction::ExportObj => self.export_obj(file_name)?,
             FileAction::GeneratePrintable => {
-                self.generate_printable(None, file_name, action.file_format)?;
+                self.generate_printable(file_name, action.file_format)?;
             }
         }
         Ok(())
@@ -2281,7 +1330,6 @@ fn render_scene(
 
 fn render_paper(
     gl_fixs: &GlFixedObjects,
-    imgui: Option<&imgui::RawContext>,
     ui: &UiSettings,
     options: &PaperOptions,
     gl_model: &GlModel,
@@ -2457,10 +1505,10 @@ fn render_paper(
         if let Some(font_tex) = font_tex {
             if ui.show_texts {
                 gl.active_texture(glow::TEXTURE0);
-                for (_ut, pt) in &gl_view.paper_text {
-                    gl.bind_texture(glow::TEXTURE_2D, Some(font_tex));
-                    gl_fixs.prg_text.draw(&u, pt, glow::TRIANGLES);
-                }
+                gl.bind_texture(glow::TEXTURE_2D, Some(font_tex));
+                gl_fixs
+                    .prg_text
+                    .draw(&u, &gl_view.paper_text, glow::TRIANGLES);
             }
         }
     }
@@ -2484,6 +1532,14 @@ impl Default for Canvas3dStatus {
             last_click: Instant::now(),
         }
     }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    _Other(u8),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -2545,82 +1601,6 @@ fn load_image_from_memory(data: &[u8], premultiply: bool) -> Result<image::RgbaI
     Ok(image)
 }
 
-fn center_button(ui: &Ui, s: String, id: &str, w: f32) -> bool {
-    let ss = ui.calc_text_size(&s);
-    let pad_x = ui.style().FramePadding.x;
-    let mut pos = ui.get_cursor_screen_pos();
-    pos.x += (w - ss.x) / 2.0 - pad_x;
-    ui.set_cursor_screen_pos(pos);
-    ui.button(lbl_id(s, id))
-}
-
-fn same_line_align(ui: &Ui, start: f32, x: f32) {
-    ui.same_line();
-    let p1 = ui.get_cursor_screen_pos();
-    ui.set_cursor_screen_pos(vec2(p1.x.max(start + x), p1.y));
-}
-
-fn build_color(
-    ui: &Ui,
-    color: &mut Color,
-    label: &str,
-    label_len: f32,
-    id: &str,
-    extra_flags: ColorEditFlags,
-) {
-    let x0 = ui.get_cursor_screen_pos().x;
-    ui.align_text_to_frame_padding();
-    ui.text(label);
-    same_line_align(ui, x0, label_len);
-    ui.color_edit_4_config(lbl_id("", id), color)
-        .flags(ColorEditFlags::NoInputs | ColorEditFlags::NoLabel | extra_flags)
-        .build();
-}
-
-fn build_length(
-    ui: &Ui,
-    value: &mut f32,
-    label: &str,
-    units: &str,
-    label_len: f32,
-    value_len: f32,
-    id: &str,
-) {
-    let x0 = ui.get_cursor_screen_pos().x;
-    ui.align_text_to_frame_padding();
-    ui.text(label);
-    same_line_align(ui, x0, label_len);
-    ui.set_next_item_width(value_len);
-    ui.input_float_config(lbl_id(units, id), value)
-        .display_format(imgui::FloatFormat::G)
-        .build();
-}
-
-fn build_line_config(
-    ui: &Ui,
-    line: &mut LineConfig,
-    label: &str,
-    units: &str,
-    label_len: f32,
-    value_len: f32,
-    id: &str,
-) {
-    build_color(
-        ui,
-        &mut line.color,
-        label,
-        label_len,
-        &format!("{id}_c"),
-        ColorEditFlags::empty(),
-    );
-    ui.same_line();
-    ui.set_next_item_width(value_len);
-    ui.input_float_config(lbl_id(units, format!("{id}_m")), &mut line.thick)
-        .display_format(imgui::FloatFormat::G)
-        .build();
-    line.thick = line.thick.max(0.0);
-}
-
 pub fn cut_to_contour(mut cuts: Vec<(Vector2, Vector2)>) -> Vec<Vector2> {
     // Order the vertices in a closed loop
     let mut res = Vec::with_capacity(cuts.len());
@@ -2652,192 +1632,6 @@ struct PrintableText {
     angle: Rad<f32>,
     align: TextAlign,
     text: String,
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[inline(never)]
-unsafe fn install_crash_backup(
-    event_loop: winit::event_loop::EventLoopProxy<easy_imgui_window::AppEvent<Box<GlobalContext>>>,
-) {
-    // This is quite unsafe, maybe even UB, but we are crashing anyway, and we are trying to save
-    // the user's data, what's the worst that could happen?
-    use signal_hook::consts::signal::*;
-    use signal_hook::iterator::Signals;
-    std::thread::spawn(move || {
-        let sigs = vec![SIGHUP, SIGINT, SIGTERM];
-        let Ok(mut signals) = Signals::new(sigs) else {
-            return;
-        };
-        let signal = signals.into_iter().next().unwrap();
-        log::error!(
-            "Got signal {}",
-            signal_hook::low_level::signal_name(signal).unwrap_or(&signal.to_string())
-        );
-
-        // Lock the main loop
-        if event_loop.send_user(MainLoopEvent::Crash).is_ok() {
-            let ctx = unsafe { &*CTX.load(std::sync::atomic::Ordering::Acquire) };
-            ctx.save_backup_on_panic();
-            std::process::abort();
-        }
-    });
-}
-
-// In a non-POSIX (Windows) system, there is no signal hook.
-// The actual type of the argument doesn't matter, so make it generic to avoid having to keep it
-// synchronized with the one above.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-unsafe fn install_crash_backup<T>(_: T) {}
-
-//impl imgui::UiBuilder for Box<GlobalContext> {
-impl GlobalContext {
-    fn build_fonts(&mut self, atlas: &mut imgui::FontAtlas) {
-        self.add_rebuild(RebuildFlags::all());
-
-        self.font_default = atlas.add_font(imgui::FontInfo::new(MPLUS_TTF));
-        self.font_default_size = 18.0;
-        self.font_big_size = 28.0;
-        self.font_small_size = 12.0;
-        let options = self.data.papercraft().options();
-
-        // Nominal size for the font used by the renderer. It is scaled with the output resolution.
-        self.font_render_size =
-            (4.0 * options.edge_id_font_size * options.resolution as f32 / 72.0).round();
-
-        self.logo_rect = atlas.add_custom_rect([LOGO_IMG.width(), LOGO_IMG.height()], |img| {
-            img.copy_from(&*LOGO_IMG, 0, 0).unwrap();
-        });
-
-        // Each image is 48x48
-        const W: u32 = 48;
-        const H: u32 = 48;
-        self.icons_rect[0] = atlas.add_custom_rect([W, H], |img| {
-            img.copy_from(&*ICONS_IMG.view(0, 0, W, H), 0, 0).unwrap();
-        });
-        self.icons_rect[1] = atlas.add_custom_rect([W, H], |img| {
-            img.copy_from(&*ICONS_IMG.view(W, 0, W, H), 0, 0).unwrap();
-        });
-        self.icons_rect[2] = atlas.add_custom_rect([W, H], |img| {
-            img.copy_from(&*ICONS_IMG.view(0, H, W, H), 0, 0).unwrap();
-        });
-    }
-}
-impl imgui::UiBuilder for Box<GlobalContext> {
-    fn do_ui(&mut self, ui: &Ui) {
-        //ui.show_demo_window(None);
-        ui.set_next_window_pos(vec2(0.0, 0.0), imgui::Cond::Always, vec2(0.0, 0.0));
-        let vw = ui.get_main_viewport();
-        let sz = vw.size(); //&ui.get_content_region_avail();
-        ui.set_next_window_size(sz, imgui::Cond::Always);
-        ui.window_config(lbl("papercraft"))
-            .flags(
-                imgui::WindowFlags::NoDecoration
-                    | imgui::WindowFlags::NoResize
-                    | imgui::WindowFlags::MenuBar
-                    | imgui::WindowFlags::NoBringToFrontOnFocus
-                    | imgui::WindowFlags::NoNav,
-            )
-            .push_for_begin((
-                (
-                    imgui::StyleVar::WindowPadding,
-                    imgui::StyleValue::Vec2([0.0, 0.0].into()),
-                ),
-                (imgui::StyleVar::WindowRounding, imgui::StyleValue::F32(0.0)),
-            ))
-            .with(|| {
-                let menu_action = self.build_ui(ui);
-                if let Some(menu_action) = menu_action {
-                    self.run_menu_action(ui, menu_action);
-                }
-            });
-
-        // Check if the atlas textures are still valid.
-        // TODO
-        /*
-        let text_ok = self
-            .gl_view
-            .paper_text
-            .iter()
-            .all(|&(ut, _)| ui.io().font_atlas().check_texture_unique_id(ut));
-        if !text_ok {
-            // If not, rebuild the texts, paper that contains the texts.
-            self.rebuild |= RebuildFlags::PAPER;
-        }
-        */
-
-        if self.data.ui.show_texts {
-            // SHOW_TEXTS is handled a bit differently.
-            self.rebuild |= RebuildFlags::SHOW_TEXTS;
-        }
-
-        //self.prepare_render(UiAlt::ImGui(ui), self.rebuild);
-    }
-
-    fn pre_render(&mut self, imgui: &mut imgui::CurrentContext<'_>) {
-        if self.rebuild.intersects(RebuildFlags::ANY_REDRAW_SCENE) {
-            if self.rebuild.contains(RebuildFlags::SCENE_FBO) {
-                let fbo = BinderFramebuffer::bind(&self.gl_fixs.fbo_scene);
-                renderbuffer_storage_antialias(
-                    &self.gl_fixs.gl,
-                    self.sz_scene.x as i32,
-                    self.sz_scene.y as i32,
-                    &fbo,
-                    &[
-                        (&self.gl_fixs.rbo_scene_color, glow::RGBA8),
-                        (&self.gl_fixs.rbo_scene_depth, glow::DEPTH_COMPONENT),
-                    ],
-                );
-            }
-            let vp = glr::PushViewport::new(&self.gl_fixs.gl);
-            let _fb_binder = BinderFramebuffer::bind(&self.gl_fixs.fbo_scene);
-            vp.viewport(0, 0, self.sz_scene.x as i32, self.sz_scene.y as i32);
-            unsafe {
-                let bg = self.data.papercraft().options().scene_bg_color.0;
-                self.gl_fixs.gl.clear_color(bg.r, bg.g, bg.b, bg.a);
-                self.gl_fixs.gl.clear_depth_f32(1.0);
-                self.gl_fixs
-                    .gl
-                    .clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
-            }
-            let scale = imgui.io().display_scale();
-            render_scene(
-                &self.gl_fixs,
-                &self.data.ui.trans_scene,
-                Some(self.sz_scene / (2.0 * scale)),
-                self.data.ui.show_textures,
-                &self.gl_model,
-                &self.gl_view,
-            );
-        }
-
-        if self.rebuild.intersects(RebuildFlags::ANY_REDRAW_PAPER) {
-            if self.rebuild.contains(RebuildFlags::PAPER_FBO) {
-                let fbo = BinderFramebuffer::bind(&self.gl_fixs.fbo_paper);
-                renderbuffer_storage_antialias(
-                    &self.gl_fixs.gl,
-                    self.sz_paper.x as i32,
-                    self.sz_paper.y as i32,
-                    &fbo,
-                    &[
-                        (&self.gl_fixs.rbo_paper_color, glow::RGBA8),
-                        (&self.gl_fixs.rbo_paper_stencil, glow::STENCIL_INDEX),
-                    ],
-                );
-            }
-            let vp = glr::PushViewport::new(&self.gl_fixs.gl);
-            let _fb_binder = BinderFramebuffer::bind(&self.gl_fixs.fbo_paper);
-            vp.viewport(0, 0, self.sz_paper.x as i32, self.sz_paper.y as i32);
-            render_paper(
-                &self.gl_fixs,
-                Some(imgui),
-                &self.data.ui,
-                self.data.papercraft().options(),
-                &self.gl_model,
-                &self.gl_view,
-            );
-        }
-        self.rebuild = RebuildFlags::empty();
-    }
 }
 
 /// Computes the `PrintableText` for an island.
@@ -2897,18 +1691,13 @@ fn printable_island_name(
     }
 }
 
-enum UiAlt<'a> {
-    ImGui(&'a Ui),
-    Egui(&'a mut egui::Ui),
-}
-
 struct TextHelper<'a> {
     // For now we (ab)use the egui font atlas
     ui: &'a mut egui::Ui,
 }
 
 impl TextHelper<'_> {
-    fn make_text(&mut self, pt: &PrintableText, vs: &mut Vec<((), Vec<util_gl::MVertexText>)>) {
+    fn make_text(&mut self, pt: &PrintableText, vs: &mut Vec<util_gl::MVertexText>) {
         let ttf = &*MPLUS_FONT_TTF;
 
         let ui = &mut *self.ui;
@@ -3012,11 +1801,8 @@ impl TextHelper<'_> {
                 v.pos.y = p.y;
             }
 
-            if let Some(vs) = vs.iter_mut().find(|v| v.0 == ()) {
-                vs.1.extend(vertices);
-            } else {
-                vs.push(((), vertices.into()));
-            }
+            vs.extend(vertices);
+
             x += tex_scale.scale(ttf.glyph_advance_width(glyph_id));
             prev_glyph_id = Some(glyph_id);
         }
@@ -3031,7 +1817,7 @@ pub fn find_glyph(ctx: &egui::Context, c: char, font_id: &egui::FontId) -> epain
 }
 
 mod filters {
-    use super::egui_filechooser::{Filter, FilterId, Pattern};
+    use egui_filechooser::{Filter, FilterId, Pattern};
     use tr::tr;
 
     const ALL_FILES: FilterId = FilterId(0);
@@ -3240,9 +2026,15 @@ fn check_version() -> Result<(Version, String)> {
 }
 
 impl eframe::App for GlobalContext {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         while let Ok(f) = self.idle_rx.try_recv() {
             f(ctx, self);
+        }
+
+        if let Some(window) = frame.winit_window() {
+            if let Some(new_title) = self.updated_title() {
+                window.set_title(new_title);
+            }
         }
     }
 
@@ -3341,90 +2133,62 @@ impl eframe::App for GlobalContext {
     }
 }
 
-// imgui::Key::Escape
 const _SHORTCUT_CANCEL: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Escape);
-// imgui::Key::Enter
 const SHORTCUT_OK: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Enter);
-// imgui::Key::F5
-// imgui::Key::Num1
 const SHORTCUT_FACE_MODE: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::F5);
 const SHORTCUT_FACE_MODE_ALT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num1);
-// imgui::Key::F6
-// imgui::Key::Num2
 const SHORTCUT_EDGE_MODE: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::F6);
 const SHORTCUT_EDGE_MODE_ALT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num2);
-// imgui::Key::F7
-// imgui::Key::Num3
 const SHORTCUT_FLAP_MODE: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::F7);
 const SHORTCUT_FLAP_MODE_ALT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num3);
-// (imgui::KeyMod::Ctrl, imgui::Key::Z),
 const SHORTCUT_UNDO: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
-// imgui::Key::PageUp
 const SHORTCUT_ISLAND_LABEL_UP: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::PageUp);
-// imgui::Key::PageDown
 const SHORTCUT_ISLAND_LABEL_DOWN: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::PageDown);
-// imgui::Key::Home
 const SHORTCUT_ISLAND_LABEL_TOP: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Home);
-// imgui::Key::End
 const SHORTCUT_ISLAND_LABEL_BOTTOM: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::End);
-// imgui::Key::S
 const SHORTCUT_TOGGLE_SNAP: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::S);
-// (imgui::KeyMod::Ctrl, imgui::Key::R),
 const SHORTCUT_REPACK: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::R);
-// (imgui::KeyMod::Ctrl, imgui::Key::Q),
 const SHORTCUT_QUIT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Q);
-// (imgui::KeyMod::Ctrl, imgui::Key::O),
 const SHORTCUT_OPEN: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O);
-// (imgui::KeyMod::Ctrl, imgui::Key::S),
 const SHORTCUT_SAVE: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
-// (imgui::KeyMod::Ctrl | imgui::KeyMod::Shift, imgui::Key::S),
 const SHORTCUT_SAVE_AS: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
     egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
     egui::Key::S,
 );
-// (imgui::KeyMod::Ctrl, imgui::Key::I),
 const SHORTCUT_UPDATE_MODEL: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::I);
-// (imgui::KeyMod::Ctrl, imgui::Key::P),
 const SHORTCUT_PRINTABLE: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::P);
-// imgui::Key::X
 const SHORTCUT_TOGGLE_X_RAY: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::X);
-// imgui::Key::H
 const SHORTCUT_TOGGLE_OVERLAP: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::H);
-// imgui::Key::P
 const SHORTCUT_TOGGLE_PAPER: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::P);
-// imgui::Key::T
 const SHORTCUT_TOGGLE_TEXTURE: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::T);
-// imgui::Key::D
 const SHORTCUT_TOGGLE_3D_LINES: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::D);
-// imgui::Key::B
 const SHORTCUT_TOGGLE_FLAPS: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::B);
-// imgui::Key::E
 const SHORTCUT_TOGGLE_TEXTS: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::E);
 
@@ -3883,11 +2647,11 @@ impl GlobalContext {
                     .gl
                     .clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
             }
-            let scale = 1.0; //imgui.io().display_scale();
+            let scale = ui.pixels_per_point(); //TODO check
             render_scene(
                 &self.gl_fixs,
                 &self.data.ui.trans_scene,
-                Some(self.sz_scene / (2.0 * scale)),
+                Some(self.sz_scene / scale),
                 self.data.ui.show_textures,
                 &self.gl_model,
                 &self.gl_view,
@@ -3913,7 +2677,6 @@ impl GlobalContext {
             vp.viewport(0, 0, self.sz_paper.x as i32, self.sz_paper.y as i32);
             render_paper(
                 &self.gl_fixs,
-                None,
                 &self.data.ui,
                 self.data.papercraft().options(),
                 &self.gl_model,
@@ -4947,7 +3710,6 @@ impl GlobalContext {
                             });
                         });
 
-                        ui.horizontal_centered(|ui| {});
                         ui.with_layout(egui::Layout::top_down(egui::Align::TOP).with_cross_align(egui::Align::Center), |ui| {
                             if ui.button(tr!("Reset to UI defaults")).clicked() {
                                 options.set_ui_defaults();
@@ -5033,8 +3795,8 @@ impl GlobalContext {
                         });
                     }
                 }
-                let chooser_options =
-                    filechooser::UiParameters::new(&self.filechooser_atlas).with_preview(&fd.tex);
+                let chooser_options = filechooser::UiParameters::new(&self.filechooser_atlas)
+                    .with_preview(CraftPreviewBuilder(&fd.tex));
                 let res = fd.chooser.do_ui(ui, chooser_options);
 
                 match res {
@@ -5138,7 +3900,7 @@ impl GlobalContext {
         );
 
         if matches!(modal_res, ModalResult::Idle) {
-            let res = self.run_file_action(None, &file_operation);
+            let res = self.run_file_action(&file_operation);
             match res {
                 Ok(()) => {}
                 Err(e) => {
@@ -5155,19 +3917,28 @@ impl GlobalContext {
     }
 }
 
-fn modifiers_egui(m: &egui::InputState) -> imgui::KeyMod {
-    let mut r = imgui::KeyMod::empty();
+bitflags::bitflags! {
+    pub struct KeyMod: u8 {
+        const Alt = 1 << 0;
+        const Ctrl = 1 << 1;
+        const Shift = 1 << 2;
+        const Super = 1 << 4;
+    }
+}
+
+fn modifiers_egui(m: &egui::InputState) -> KeyMod {
+    let mut r = KeyMod::empty();
     if m.modifiers.matches_any(egui::Modifiers::ALT) {
-        r |= imgui::KeyMod::Alt;
+        r |= KeyMod::Alt;
     }
     if m.modifiers.matches_any(egui::Modifiers::COMMAND) {
-        r |= imgui::KeyMod::Ctrl;
+        r |= KeyMod::Ctrl;
     }
     if m.modifiers.matches_any(egui::Modifiers::SHIFT) {
-        r |= imgui::KeyMod::Shift;
+        r |= KeyMod::Shift;
     }
     if m.keys_down.contains(&egui::Key::SuperLeft) | m.keys_down.contains(&egui::Key::SuperRight) {
-        r |= imgui::KeyMod::Super;
+        r |= KeyMod::Super;
     }
     r
 }
@@ -5209,7 +3980,7 @@ fn canvas3d_egui(ui: &mut egui::Ui, st: &mut Canvas3dStatus) {
             } else if i.pointer.middle_down() {
                 MouseButton::Middle
             } else {
-                MouseButton::Other(0)
+                MouseButton::_Other(0)
             }
         });
         match st.action {
@@ -5256,14 +4027,14 @@ fn canvas3d_egui(ui: &mut egui::Ui, st: &mut Canvas3dStatus) {
     };
 }
 
-fn load_image_from_memory_egui(data: &[u8]) -> Result<egui::ImageData> {
+fn load_image_from_memory_egui(data: &[u8]) -> Result<(egui::ImageData, image::RgbaImage)> {
     let image = load_image_from_memory(data, false)?;
     let size = [image.width() as _, image.height() as _];
     //let image_buffer = image.to_rgba8();
     let pixels = image.as_flat_samples();
     let cimg = egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_slice());
 
-    Ok(cimg.into())
+    Ok((cimg.into(), image))
 }
 
 // Similar to a check-box but nicer to be added to a menu:

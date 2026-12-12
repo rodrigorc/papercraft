@@ -115,21 +115,54 @@ fn main() {
         ..eframe::NativeOptions::default()
     };
 
-    let maybe_fatal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        eframe::run_native(
-            "Papercraft",
-            native_options,
-            Box::new(|cc| Ok(create_egui_app(cli, config, logo_img, icons_img, cc))),
-        )
-        .unwrap();
+    let prev_panic = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // If it crashes try to save a backup
+        unsafe {
+            let ctx = CTX.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::Acquire);
+            if !ctx.is_null() {
+                (*ctx).save_backup_on_panic();
+            }
+        }
+        prev_panic(info);
     }));
-    // If it crashes try to save a backup
-    if let Err(e) = maybe_fatal {
-        CTX.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
-        //if let Some(ctx) = &main.app() {
-        //    ctx.save_backup_on_panic();
-        //}
-        std::panic::resume_unwind(e);
+
+    eframe::run_native(
+        "Papercraft",
+        native_options,
+        Box::new(|cc| Ok(create_egui_app(cli, config, logo_img, icons_img, cc))),
+    )
+    .unwrap();
+}
+
+// To send events to the idle loop
+type IdleRx = std::sync::mpsc::Receiver<
+    Box<dyn for<'a, 'b> FnOnce(&'a egui::Context, &'b mut GlobalContext) + Send>,
+>;
+type IdleTx = std::sync::mpsc::Sender<
+    Box<dyn for<'a, 'b> FnOnce(&'a egui::Context, &'b mut GlobalContext) + Send>,
+>;
+
+#[derive(Clone)]
+struct ContextProxy {
+    ctx: egui::Context,
+    idle_tx: IdleTx,
+}
+
+impl ContextProxy {
+    fn new(ctx: &egui::Context) -> (ContextProxy, IdleRx) {
+        let (idle_tx, idle_rx) = std::sync::mpsc::channel();
+        let proxy = ContextProxy {
+            ctx: ctx.clone(),
+            idle_tx,
+        };
+        (proxy, idle_rx)
+    }
+    fn send(&self, f: impl FnOnce(&egui::Context, &mut GlobalContext) + Send + 'static) {
+        let Ok(_) = self.idle_tx.send(Box::new(f)) else {
+            return;
+        };
+        self.ctx.request_repaint();
     }
 }
 
@@ -137,6 +170,47 @@ fn main() {
 enum MainLoopEvent {
     Crash,
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[inline(never)]
+unsafe fn install_crash_backup(proxy: ContextProxy) {
+    // This is quite unsafe, maybe even UB, but we are crashing anyway, and we are trying to save
+    // the user's data, what's the worst that could happen?
+    use signal_hook::consts::signal::*;
+    use signal_hook::iterator::Signals;
+    std::thread::spawn(move || {
+        let sigs = vec![SIGHUP, SIGINT, SIGTERM];
+        let Ok(mut signals) = Signals::new(sigs) else {
+            return;
+        };
+        let signal = signals.into_iter().next().unwrap();
+        log::error!(
+            "Got signal {}",
+            signal_hook::low_level::signal_name(signal).unwrap_or(&signal.to_string())
+        );
+
+        // Lock the main loop, just in case
+        proxy.send(|_, _| {
+            loop {
+                std::thread::park();
+            }
+        });
+
+        unsafe {
+            let ctx = CTX.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::Acquire);
+            if !ctx.is_null() {
+                (*ctx).save_backup_on_panic();
+            }
+        }
+        std::process::abort();
+    });
+}
+
+// In a non-POSIX (Windows) system, there is no signal hook.
+// The actual type of the argument doesn't matter, so make it generic to avoid having to keep it
+// synchronized with the one above.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+unsafe fn install_crash_backup<T>(_: T) {}
 
 static CTX: AtomicPtr<GlobalContext> = AtomicPtr::new(std::ptr::null_mut());
 
@@ -147,18 +221,6 @@ fn create_egui_app(
     icons_img: egui::ImageData,
     cc: &eframe::CreationContext<'_>,
 ) -> Box<GlobalContext> {
-    let mut fonts = egui::FontDefinitions::default();
-    let mplus = String::from("M+1");
-    fonts.font_data.insert(
-        mplus.clone(),
-        Arc::new(egui::FontData::from_static(MPLUS_TTF)),
-    );
-    fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .insert(0, mplus);
-    //cc.egui_ctx.set_fonts(fonts);
     cc.egui_ctx.add_font(egui::FontInsert::new(
         "M+1",
         egui::FontData::from_static(MPLUS_TTF),
@@ -213,7 +275,7 @@ fn create_egui_app(
         .egui_ctx
         .load_texture("logo", logo_img, egui::TextureOptions::default());
 
-    let (idle_tx, idle_rx) = std::sync::mpsc::channel();
+    let (ctx_proxy, idle_rx) = ContextProxy::new(&cc.egui_ctx);
 
     let last_path = if let Some(file_op) = &cmd_file_action {
         file_op
@@ -236,8 +298,8 @@ fn create_egui_app(
         gl_view,
         icons_tex,
         logo_tex,
+        ctx_proxy,
         idle_rx,
-        idle_tx,
         data,
         file_name: None,
         rebuild: RebuildFlags::all(),
@@ -264,7 +326,19 @@ fn create_egui_app(
         quit_requested: None,
         title: String::new(),
     };
-    Box::new(ctx)
+
+    let mut ctx = Box::new(ctx);
+
+    // SAFETY: This code will only be run once, and the ctx is in a box,
+    // so it will not be moved around memory.
+    // Using the pointer will still be technical UB, probably, but hopefully
+    // we'll never need it.
+    unsafe {
+        CTX.store(&raw mut *ctx, std::sync::atomic::Ordering::Release);
+        install_crash_backup(ctx.ctx_proxy.clone());
+    }
+
+    ctx
 }
 
 fn build_gl_fixs(gl: GlContext) -> Result<GlFixedObjects> {
@@ -460,8 +534,8 @@ struct GlobalContext {
     gl_view: GlView,
     icons_tex: egui::TextureHandle,
     logo_tex: egui::TextureHandle,
-    idle_tx: std::sync::mpsc::Sender<Box<dyn FnOnce(&egui::Context, &mut GlobalContext) + Send>>,
-    idle_rx: std::sync::mpsc::Receiver<Box<dyn FnOnce(&egui::Context, &mut GlobalContext) + Send>>,
+    ctx_proxy: ContextProxy,
+    idle_rx: IdleRx,
     data: PapercraftContext,
     file_name: Option<PathBuf>,
     rebuild: RebuildFlags,
@@ -599,6 +673,16 @@ enum MenuAction {
     ToggleDocProperties { ignore_changes: bool },
     RepackIslands { alphabetically: bool },
     ToggleViewSetting(ViewSetting),
+}
+
+impl Drop for GlobalContext {
+    fn drop(&mut self) {
+        // if CTX is self, set it to null to avoid trying to use a destroyed object
+        let prev = CTX.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel);
+        if !std::ptr::eq(prev, self) {
+            CTX.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 #[allow(clippy::collapsible_if)]
@@ -1266,933 +1350,7 @@ impl GlobalContext {
             }
         }
     }
-}
 
-fn render_scene(
-    gl_fixs: &GlFixedObjects,
-    trans_scene: &Transformation3D,
-    view_size: Option<Vector2>,
-    show_textures: bool,
-    gl_model: &GlModel,
-    gl_view: &GlView,
-) {
-    let gl = &gl_fixs.gl;
-
-    let light0 = Vector3::new(-0.5, -0.4, -0.8).normalize() * 0.55;
-    let light1 = Vector3::new(0.8, 0.2, 0.4).normalize() * 0.25;
-
-    let mut u = Uniforms3D {
-        m: trans_scene.persp * trans_scene.view,
-        mnormal: trans_scene.mnormal, // should be transpose of inverse
-        lights: [light0, light1],
-        tex: 0,
-        texturize: 0,
-    };
-    let uline = view_size.map(|view_size| Uniforms3DLine { view_size });
-    unsafe {
-        gl.enable(glow::BLEND);
-        gl.enable(glow::DEPTH_TEST);
-        gl.depth_func(glow::LEQUAL);
-        gl.blend_func_separate(
-            glow::SRC_ALPHA,
-            glow::ONE_MINUS_SRC_ALPHA,
-            glow::ONE,
-            glow::ONE_MINUS_SRC_ALPHA,
-        );
-
-        gl.bind_vertex_array(Some(gl_fixs.vao.id()));
-        if show_textures && let Some(tex) = &gl_model.textures {
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(tex.id()));
-            u.texturize = 1;
-        }
-
-        gl_fixs.prg_scene_solid.draw(
-            &u,
-            (&gl_model.vertices, &gl_view.vertices_sel),
-            glow::TRIANGLES,
-        );
-
-        if view_size.is_some() {
-            gl_fixs.prg_scene_line.draw(
-                (&u, &uline),
-                (
-                    &gl_model.scene_vertices_edge,
-                    &gl_view.scene_vertices_edge_status,
-                ),
-                glow::TRIANGLES,
-            );
-        }
-
-        gl.bind_vertex_array(None);
-    }
-}
-
-fn render_paper(
-    gl_fixs: &GlFixedObjects,
-    ui: &UiSettings,
-    options: &PaperOptions,
-    gl_model: &GlModel,
-    gl_view: &GlView,
-) {
-    let gl = &gl_fixs.gl;
-
-    let mut u = Uniforms2D {
-        m: ui.trans_paper.ortho * ui.trans_paper.mx,
-        tex: 0,
-        texturize: 0,
-        notex_color: Rgba::new(0.75, 0.75, 0.75, 1.0),
-    };
-
-    unsafe {
-        if ui.draw_paper {
-            let bg = options.paper_bg_color.0;
-            gl.clear_color(bg.r, bg.g, bg.b, bg.a);
-            // Out-of-paper area counts as a big imaginary piece, for overlapping purposes.
-            // The stencil starts with 1 and is reduced to 0 when drawing the pages.
-            gl.clear_stencil(1);
-        } else {
-            let bg = options.paper_color.0;
-            gl.clear_color(bg.r, bg.g, bg.b, bg.a);
-            // If pages are not drawn, then out-of-paper doesn't count as an overlap.
-            // The stencil starts with 0 directly
-            gl.clear_stencil(0);
-        }
-        gl.stencil_mask(0xff);
-        gl.stencil_func(glow::ALWAYS, 0, 0);
-        gl.disable(glow::STENCIL_TEST);
-
-        gl.clear(glow::COLOR_BUFFER_BIT | glow::STENCIL_BUFFER_BIT);
-
-        gl.enable(glow::BLEND);
-        gl.blend_func_separate(
-            glow::SRC_ALPHA,
-            glow::ONE_MINUS_SRC_ALPHA,
-            glow::ONE,
-            glow::ONE_MINUS_SRC_ALPHA,
-        );
-
-        gl.bind_vertex_array(Some(gl_fixs.vao.id()));
-        if let (Some(tex), true) = (&gl_model.textures, ui.show_textures) {
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(tex.id()));
-            u.texturize = 1;
-        }
-
-        // The paper
-        if ui.draw_paper {
-            gl.enable(glow::STENCIL_TEST);
-            gl.stencil_op(glow::KEEP, glow::KEEP, glow::ZERO);
-
-            gl_fixs
-                .prg_paper_solid
-                .draw(&u, &gl_view.paper_vertices_page, glow::TRIANGLES);
-
-            gl.disable(glow::STENCIL_TEST);
-
-            gl_fixs
-                .prg_paper_line
-                .draw(&u, &gl_view.paper_vertices_margin, glow::TRIANGLES);
-        }
-
-        // Line Flaps
-        if ui.show_flaps {
-            gl_fixs
-                .prg_paper_line
-                .draw(&u, &gl_view.paper_vertices_flap_edge, glow::TRIANGLES);
-        }
-
-        gl.enable(glow::STENCIL_TEST);
-        gl.stencil_op(glow::KEEP, glow::KEEP, glow::INCR);
-
-        // Solid Flaps
-        if ui.show_flaps {
-            gl_fixs
-                .prg_paper_solid
-                .draw(&u, &gl_view.paper_vertices_flap, glow::TRIANGLES);
-        }
-        gl.disable(glow::STENCIL_TEST);
-
-        // Borders
-        gl_fixs
-            .prg_paper_line
-            .draw(&u, &gl_view.paper_vertices_edge_cut, glow::TRIANGLES);
-
-        gl.enable(glow::STENCIL_TEST);
-
-        // Textured faces
-        gl_fixs.prg_paper_solid.draw(
-            &u,
-            (
-                &gl_model.vertices,
-                &gl_view.vertices_sel,
-                &gl_view.paper_vertices,
-            ),
-            glow::TRIANGLES,
-        );
-
-        gl.disable(glow::STENCIL_TEST);
-
-        // Shadow Flaps
-        u.texturize = 0;
-        if ui.show_flaps {
-            u.notex_color = Rgba::new(0.0, 0.0, 0.0, 0.0);
-            gl_fixs
-                .prg_paper_solid
-                .draw(&u, &gl_view.paper_vertices_shadow_flap, glow::TRIANGLES);
-            u.notex_color = Rgba::new(0.75, 0.75, 0.75, 1.0);
-        }
-
-        // Creases
-        gl.active_texture(glow::TEXTURE1);
-        gl.bind_texture(glow::TEXTURE_1D, Some(gl_view.tex_fold_mountain.id()));
-
-        gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_1D, Some(gl_view.tex_fold_valley.id()));
-        gl_fixs.prg_paper_line_dash.draw(
-            (&u, &Uniforms2DDash { tex_2: 1 }),
-            (
-                &gl_view.paper_vertices_edge_crease,
-                &gl_view.paper_vertices_edge_kind,
-            ),
-            glow::TRIANGLES,
-        );
-
-        // Selected edge
-        if !gl_view.paper_vertices_edge_sel.is_empty() {
-            gl_fixs
-                .prg_paper_line
-                .draw(&u, &gl_view.paper_vertices_edge_sel, glow::TRIANGLES);
-        }
-
-        // Draw the highlight overlap if "1 < STENCIL"
-        gl.enable(glow::STENCIL_TEST);
-        gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
-
-        if ui.highlight_overlaps {
-            // Draw the overlapped highlight if "1 < STENCIL"
-            let uq = UniformQuad {
-                color: options.paper_highlight_color.to_rgba(),
-            };
-            gl.stencil_func(glow::LESS, 1, 0xff);
-            gl_fixs
-                .prg_quad
-                .draw(&uq, glr::NilVertexAttrib(3), glow::TRIANGLES);
-
-            // Draw the highlight dim if "1 >= STENCIL"
-            let uq = UniformQuad {
-                color: Rgba::new(1.0, 1.0, 1.0, 0.9),
-            };
-            gl.stencil_func(glow::GEQUAL, 1, 0xff);
-            gl_fixs
-                .prg_quad
-                .draw(&uq, glr::NilVertexAttrib(3), glow::TRIANGLES);
-        } else {
-            // If highlight is disabled draw the overlaps anyway, but dimmer, or else it would be invisible
-            let mut color = options.paper_highlight_color.to_rgba();
-            color.a /= 2.0;
-            let uq = UniformQuad { color };
-            gl.stencil_func(glow::LESS, 1, 0xff);
-            gl_fixs
-                .prg_quad
-                .draw(&uq, glr::NilVertexAttrib(3), glow::TRIANGLES);
-        }
-
-        gl.disable(glow::STENCIL_TEST);
-
-        let font_tex = *gl_fixs.font_tex.lock().unwrap();
-        // Draw the texts
-        if let Some(font_tex) = font_tex {
-            if ui.show_texts {
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(font_tex));
-                gl_fixs
-                    .prg_text
-                    .draw(&u, &gl_view.paper_text, glow::TRIANGLES);
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-struct Canvas3dStatus {
-    mouse_pos: Vector2,
-    // When a dragging action, the position of the first click
-    mouse_pos_on_drag: Vector2,
-    action: Canvas3dAction,
-    last_click: Instant,
-}
-
-impl Default for Canvas3dStatus {
-    fn default() -> Self {
-        Self {
-            mouse_pos: Vector2::zero(),
-            mouse_pos_on_drag: Vector2::zero(),
-            action: Canvas3dAction::None,
-            last_click: Instant::now(),
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum MouseButton {
-    Left,
-    Right,
-    Middle,
-    _Other(u8),
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum Canvas3dAction {
-    // The mouse is nowhere to be seen.
-    None,
-    // The mouse is moved over the canvas without pressing buttons
-    Hovering,
-    // A button has just been clicked
-    Clicked(MouseButton),
-    // A button is held pressed, but without moving
-    Pressed(MouseButton),
-    // A pressed button has been released
-    Released(MouseButton),
-    // A button has just been double-clicked, this replaces the second Clicked.
-    DoubleClicked(MouseButton),
-    // The mouse is being dragged while a button is pressed, it is converted from a Pressed.
-    Dragging(MouseButton),
-    // The Drag has ended (Released is not generated)
-    DragEnd(MouseButton),
-}
-
-fn premultiply_image(img: &mut image::RgbaImage) {
-    for p in img.pixels_mut() {
-        let a = u32::from(p.0[3]);
-        for i in &mut p.0[0..3] {
-            *i = (u32::from(*i) * a / 255) as u8;
-        }
-    }
-}
-
-fn demultiply_image(img: &mut image::RgbaImage) {
-    use std::num::{NonZeroU8, NonZeroU32};
-
-    for p in img.pixels_mut() {
-        let Some(a) = NonZeroU8::new(p.0[3]) else {
-            // If alpha is 0 we don't know the real color (divide by zero).
-            // Common wisdom says to use transparent black, that is (0, 0, 0, 0), but that
-            // may cause dark fringes around edges in some viewers (I suspect they do some blurring or rescaling or something)
-            // and the transparent black gets mixed with non-transparent-non-black pixels.
-            // Since background paper is almost always white, using a white transparent would cause white fringes instead, that are much less noticeable, in general.
-            // If they still annoy you, don't use PDFs for images!
-            p.0 = [255, 255, 255, 0];
-            continue;
-        };
-        let a = NonZeroU32::from(a);
-        for i in &mut p.0[0..3] {
-            *i = (u32::from(*i) * 255 / a).clamp(0, 255) as u8;
-        }
-    }
-}
-
-fn load_image_from_memory(data: &[u8], premultiply: bool) -> Result<image::RgbaImage> {
-    let image = image::load_from_memory_with_format(data, image::ImageFormat::Png)?;
-    let mut image = image.into_rgba8();
-    if premultiply {
-        premultiply_image(&mut image);
-    }
-    Ok(image)
-}
-
-pub fn cut_to_contour(mut cuts: Vec<(Vector2, Vector2)>) -> Vec<Vector2> {
-    // Order the vertices in a closed loop
-    let mut res = Vec::with_capacity(cuts.len());
-    while let Some(mut p) = cuts.pop() {
-        res.push(p.0);
-        while let Some((next, _)) = cuts
-            .iter()
-            .enumerate()
-            .map(|(idx, (v0, _))| (idx, v0.distance2(p.1)))
-            .min_by_key(|(_, a)| TotalF32(*a))
-        {
-            p = cuts.swap_remove(next);
-            res.push(p.0);
-        }
-        // the last point should connect to the first
-    }
-    res
-}
-
-enum TextAlign {
-    Near,
-    Center,
-    Far,
-}
-
-struct PrintableText {
-    size: f32,
-    pos: Vector2,
-    angle: Rad<f32>,
-    align: TextAlign,
-    text: String,
-}
-
-/// Computes the `PrintableText` for an island.
-/// The `contour` can be provided as an optimization.
-fn printable_island_name(
-    papercraft: &Papercraft,
-    i_island: IslandKey,
-    args: &PaperDrawFaceArgs,
-    extra: &PaperDrawFaceArgsExtra,
-) -> PrintableText {
-    let options = papercraft.options();
-    let edge_id_font_size = options.edge_id_font_size * 25.4 / 72.0; // pt to mm
-    let island = papercraft.island_by_key(i_island).unwrap();
-
-    let pos = match options.edge_id_position {
-        // On top (None should not happen)
-        EdgeIdPosition::None | EdgeIdPosition::Outside => {
-            let mut top = vec2(f32::MAX, f32::MAX);
-            let perimeter = papercraft.island_perimeter(i_island);
-            for peri in perimeter.iter() {
-                args.lines_by_cut_info(
-                    extra.cut_info().unwrap(),
-                    peri.i_edge(),
-                    peri.face_sign(),
-                    |p0, _| {
-                        if p0.y < top.y {
-                            top = p0;
-                        }
-                    },
-                );
-            }
-            top - vec2(0.0, edge_id_font_size)
-        }
-        // In the middle
-        EdgeIdPosition::Inside => {
-            let (flat_face, total_area) = papercraft.get_biggest_flat_face(island);
-            // Compute the center of mass of the flat-face, that will be the
-            // weighted mean of the centers of masses of each single face.
-            let center: Vector2 = flat_face
-                .iter()
-                .map(|(i_face, area)| {
-                    let vv: Vector2 = args.vertices_for_face(*i_face).into_iter().sum();
-                    vv * *area
-                })
-                .sum();
-            // Don't forget to divide the center of each triangle by 3!
-            let center = center / total_area / 3.0;
-            center + vec2(0.0, edge_id_font_size)
-        }
-    };
-    PrintableText {
-        size: 2.0 * edge_id_font_size,
-        pos,
-        angle: Rad(0.0),
-        align: TextAlign::Center,
-        text: String::from(island.name()),
-    }
-}
-
-struct TextHelper<'a> {
-    // For now we (ab)use the egui font atlas
-    ui: &'a mut egui::Ui,
-}
-
-impl TextHelper<'_> {
-    fn make_text(&mut self, pt: &PrintableText, vs: &mut Vec<util_gl::MVertexText>) {
-        let ttf = &*MPLUS_FONT_TTF;
-
-        let ui = &mut *self.ui;
-
-        let tex_font_size = 128.0;
-        let font_id = egui::FontId::new(tex_font_size, egui::FontFamily::Proportional);
-
-        let tex_res = ui
-            .tex_manager()
-            .read()
-            .meta(egui::TextureId::default())
-            .unwrap()
-            .resolution;
-
-        let font_scale = ttf.scaler(pt.size);
-        let tex_scale = ttf.scaler(tex_font_size);
-        // x is the advance in tex coordinates
-        let mut x = 0.0;
-        let liga_source = ttf_subset::LigatureSource::default();
-        let width = || font_scale.scale(ttf_subset::measure_text(&pt.text, ttf, liga_source));
-        // x_offset is the horizontal position in mm
-        let x_offset = match pt.align {
-            TextAlign::Near => 0.0,
-            TextAlign::Center => -width() / 2.0,
-            TextAlign::Far => -width(),
-        };
-
-        let matrix =
-            // Position of the whole text
-            Matrix3::from_translation(pt.pos)
-            // Rotation of the whole text
-            * Matrix3::from(cgmath::Matrix2::from_angle(pt.angle))
-            // Alignment of the text
-            * Matrix3::from_translation(vec2(x_offset, 0.0))
-            // The quads use atlas_font metrics, convert to proper font size
-            * Matrix3::from_scale(font_scale.factor() / tex_scale.factor())
-            ;
-
-        let glyphs = ttf_subset::encode_glyphs(&pt.text, ttf, liga_source, None);
-        let mut prev_glyph_id = None;
-        for glyph_id in glyphs {
-            let c = match ttf.unmap_glyph(glyph_id) {
-                Some(ttf_subset::Char(c)) => c,
-                None => continue,
-                /* {
-                    let custom_c = self.font_glyph_inv_map.unmap_glyph(glyph_id);
-                    let ff = ui.get_font(self.font_id);
-                    ff.add_remap_codepoint_to_glyph(
-                        char::from_u32(u32::from(custom_c)).unwrap(),
-                        0,
-                        glyph_id.0 as i32,
-                    );
-                    custom_c
-                } */
-            };
-            let glyph = find_glyph(ui, char::try_from(c as u32).unwrap(), &font_id);
-            if let Some(kern) = prev_glyph_id.and_then(|prev| ttf.kerning(prev, glyph_id)) {
-                x += tex_scale.scale(kern);
-            }
-            // This adjusts the baselline and the x-lead
-            let p0 = glyph.uv_rect.offset;
-            let p1 = p0 + glyph.uv_rect.size;
-            let uv0 = glyph.uv_rect.min;
-            let uv1 = glyph.uv_rect.max;
-            let mut p0 = vec2(p0.x, p0.y);
-            let mut p1 = vec2(p1.x, p1.y);
-            let uv0 = vec2(
-                uv0[0] as f32 / tex_res[0] as f32,
-                uv0[1] as f32 / tex_res[1] as f32,
-            );
-            let uv1 = vec2(
-                uv1[0] as f32 / tex_res[0] as f32,
-                uv1[1] as f32 / tex_res[1] as f32,
-            );
-            p0.x += x;
-            p1.x += x;
-
-            let mut vertices = [
-                util_gl::MVertexText { pos: p0, uv: uv0 },
-                util_gl::MVertexText {
-                    pos: vec2(p1.x, p0.y),
-                    uv: vec2(uv1.x, uv0.y),
-                },
-                util_gl::MVertexText {
-                    pos: vec2(p0.x, p1.y),
-                    uv: vec2(uv0.x, uv1.y),
-                },
-                util_gl::MVertexText {
-                    pos: vec2(p0.x, p1.y),
-                    uv: vec2(uv0.x, uv1.y),
-                },
-                util_gl::MVertexText {
-                    pos: vec2(p1.x, p0.y),
-                    uv: vec2(uv1.x, uv0.y),
-                },
-                util_gl::MVertexText { pos: p1, uv: uv1 },
-            ];
-            for v in &mut vertices {
-                let p = matrix.transform_point(Point2::from_vec(v.pos)).to_vec();
-                v.pos.x = p.x;
-                v.pos.y = p.y;
-            }
-
-            vs.extend(vertices);
-
-            x += tex_scale.scale(ttf.glyph_advance_width(glyph_id));
-            prev_glyph_id = Some(glyph_id);
-        }
-    }
-}
-
-pub fn find_glyph(ctx: &egui::Context, c: char, font_id: &egui::FontId) -> epaint::text::Glyph {
-    let text = c.to_string();
-    let galley =
-        ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text, font_id.clone(), egui::Color32::WHITE));
-    galley.rows[0].row.glyphs[0]
-}
-
-mod filters {
-    use egui_filechooser::{Filter, FilterId, Pattern};
-    use tr::tr;
-
-    const ALL_FILES: FilterId = FilterId(0);
-    const ALL_MODELS: FilterId = FilterId(1);
-    const CRAFT: FilterId = FilterId(2);
-    const WAVEFRONT: FilterId = FilterId(3);
-    const PEPAKURA: FilterId = FilterId(4);
-    const STL: FilterId = FilterId(5);
-    pub const PDF: FilterId = FilterId(6);
-    const SVG: FilterId = FilterId(7);
-    const PNG: FilterId = FilterId(8);
-    const GLTF: FilterId = FilterId(9);
-    pub const SVG_MULTIPAGE: FilterId = FilterId(10);
-
-    pub fn ext(filter: Option<FilterId>) -> Option<&'static str> {
-        let ext = match filter? {
-            CRAFT => "craft",
-            WAVEFRONT => "obj",
-            PEPAKURA => "pdo",
-            STL => "stl",
-            PDF => "pdf",
-            SVG | SVG_MULTIPAGE => "svg",
-            PNG => "png",
-            GLTF => "glb",
-            _ => return None,
-        };
-        Some(ext)
-    }
-
-    pub fn craft() -> Filter {
-        Filter {
-            id: CRAFT,
-            text: tr!("Papercraft") + " (*.craft)",
-            globs: vec![Pattern::new("*.craft").unwrap()],
-        }
-    }
-
-    pub fn all_models() -> Filter {
-        Filter {
-            id: ALL_MODELS,
-            text: tr!("All models") + " (*.obj *.pdo *.stl *.gltf *.glb)",
-            globs: vec![
-                Pattern::new("*.obj").unwrap(),
-                Pattern::new("*.pdo").unwrap(),
-                Pattern::new("*.stl").unwrap(),
-                Pattern::new("*.gltf").unwrap(),
-                Pattern::new("*.glb").unwrap(),
-            ],
-        }
-    }
-
-    pub fn wavefront() -> Filter {
-        Filter {
-            id: WAVEFRONT,
-            text: tr!("Wavefront") + " (*.obj)",
-            globs: vec![Pattern::new("*.obj").unwrap()],
-        }
-    }
-
-    pub fn pepakura() -> Filter {
-        Filter {
-            id: PEPAKURA,
-            text: tr!("Pepakura") + " (*.pdo)",
-            globs: vec![Pattern::new("*.pdo").unwrap()],
-        }
-    }
-
-    pub fn stl() -> Filter {
-        Filter {
-            id: STL,
-            text: tr!("Stl") + " (*.stl)",
-            globs: vec![Pattern::new("*.stl").unwrap()],
-        }
-    }
-
-    pub fn gltf() -> Filter {
-        Filter {
-            id: GLTF,
-            text: tr!("glTF") + " (*.glb *.gltf)",
-            globs: vec![
-                Pattern::new("*.glb").unwrap(),
-                Pattern::new("*.gltf").unwrap(),
-            ],
-        }
-    }
-
-    pub fn pdf() -> Filter {
-        Filter {
-            id: PDF,
-            text: tr!("PDF documents") + " (*.pdf)",
-            globs: vec![Pattern::new("*.pdf").unwrap()],
-        }
-    }
-
-    pub fn svg() -> Filter {
-        Filter {
-            id: SVG,
-            text: tr!("SVG images") + " (*.svg)",
-            globs: vec![Pattern::new("*.svg").unwrap()],
-        }
-    }
-
-    pub fn svg_multipage() -> Filter {
-        Filter {
-            id: SVG_MULTIPAGE,
-            text: tr!("Inkscape SVG multipage") + " (*.svg)",
-            globs: vec![Pattern::new("*.svg").unwrap()],
-        }
-    }
-
-    pub fn png() -> Filter {
-        Filter {
-            id: PNG,
-            text: tr!("PNG images") + " (*.png)",
-            globs: vec![Pattern::new("*.png").unwrap()],
-        }
-    }
-
-    pub fn all_files() -> Filter {
-        Filter {
-            id: ALL_FILES,
-            text: tr!("All files"),
-            globs: vec![],
-        }
-    }
-}
-
-static MAX_ANTIALIAS: LazyLock<i32> = LazyLock::new(|| {
-    std::env::var("PAPERCRAFT_ANTIALIAS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(i32::MAX)
-});
-
-fn renderbuffer_storage_antialias<T: glr::BinderFBOTarget>(
-    gl: &GlContext,
-    width: i32,
-    height: i32,
-    fbo: &glr::BinderFramebufferT<T>,
-    rbos: &[(&glr::Renderbuffer, u32)],
-) -> i32 {
-    unsafe {
-        let rb_binder = BinderRenderbuffer::bind(rbos[0].0);
-        for samples in MULTISAMPLES {
-            gl.get_error(); //clear error
-            if *samples > *MAX_ANTIALIAS {
-                continue;
-            }
-
-            for (rbo, internal_format) in rbos {
-                rb_binder.rebind(rbo);
-                gl.renderbuffer_storage_multisample(
-                    rb_binder.target(),
-                    *samples,
-                    *internal_format,
-                    width,
-                    height,
-                );
-            }
-            if gl.get_error() == 0
-                && gl.check_framebuffer_status(fbo.target()) == glow::FRAMEBUFFER_COMPLETE
-            {
-                log::debug!("antialias samples {}", *samples);
-                return *samples;
-            }
-        }
-
-        for (rbo, internal_format) in rbos {
-            rb_binder.rebind(rbo);
-            gl.renderbuffer_storage(rb_binder.target(), *internal_format, width, height);
-        }
-        log::debug!("antialias samples 0");
-        0
-    }
-}
-
-fn check_version() -> Result<(Version, String)> {
-    let cli = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-
-    let req = cli
-        .get("https://github.com/rodrigorc/papercraft/releases/latest")
-        .build()?;
-    let res = cli.execute(req)?.error_for_status()?;
-    if !res.status().is_redirection() {
-        log::warn!("Version check: expected a redirect, got {}", res.status());
-        anyhow::bail!(tr!("Unknown version"));
-    }
-    let location = res
-        .headers()
-        .get(&reqwest::header::LOCATION)
-        .ok_or_else(|| {
-            log::warn!("Version check: no location header");
-            anyhow::anyhow!(tr!("Unknown version"))
-        })?
-        .to_str()?;
-    log::info!("Latest release at {location}");
-    let slash = location.rfind('/').ok_or_else(|| {
-        log::warn!("Version check: no version in '{location}'");
-        anyhow::anyhow!(tr!("Unknown version"))
-    })?;
-    let version = &location[slash + 1..];
-    let version = version.strip_prefix("v").unwrap_or(version);
-    Ok((Version::new(version), String::from(location)))
-}
-
-impl eframe::App for GlobalContext {
-    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        while let Ok(f) = self.idle_rx.try_recv() {
-            f(ctx, self);
-        }
-
-        if let Some(window) = frame.winit_window() {
-            if let Some(new_title) = self.updated_title() {
-                window.set_title(new_title);
-            }
-        }
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let mut menu_action = egui::Panel::top("menu")
-            .show(ui, |ui| self.build_menu_and_shortcuts_egui(ui))
-            .inner;
-
-        self.build_toolbar_egui(ui);
-
-        self.build_statusbar_egui(ui);
-
-        // The main area
-        egui::CentralPanel::no_frame().show(ui, |ui| {
-            let width = ui.available_width();
-
-            egui::Panel::left("scene")
-                .resizable(true)
-                .default_size(width / 2.0)
-                .size_range(80.0..=width - 80.0)
-                .frame(egui::Frame::canvas(ui.style()))
-                .show(ui, |ui| {
-                    ui.take_available_space();
-                    self.build_scene_egui(ui);
-                });
-
-            egui::CentralPanel::no_frame()
-                .frame(egui::Frame::canvas(ui.style()))
-                .show(ui, |ui| {
-                    ui.take_available_space();
-                    self.build_paper_egui(ui);
-                });
-        });
-
-        self.build_about_egui(ui);
-        self.build_config_dialog_egui(ui);
-        self.build_options_dialog_egui(ui);
-        self.build_modal_error_message_egui(ui);
-        self.build_modal_file_dialog_egui(ui);
-        self.build_modal_file_action_egui(ui);
-        self.build_confirm_message_egui(ui, &mut menu_action);
-
-        if let Some(menu_action) = menu_action {
-            self.run_menu_action_egui(menu_action);
-        }
-
-        match self.quit_requested {
-            Some(WithConfirm::Confirmed) => {
-                ui.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            Some(WithConfirm::Requested) => {
-                self.quit_requested = None;
-                self.open_confirmation_dialog_egui(
-                    &tr!("Quit?"),
-                    &tr!("The model has not been saved, continue anyway?"),
-                    MenuAction::Quit(WithConfirm::Confirmed),
-                );
-            }
-            None => {}
-        }
-
-        // Don't close unless it is explicitly allowed
-        if self.quit_requested != Some(WithConfirm::Confirmed)
-            && ui.input(|i| i.viewport().close_requested())
-        {
-            self.quit_requested = Some(self.check_modified());
-            ui.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        }
-
-        if let Some((options, push_undo)) = self.options_applied.take() {
-            self.set_papercraft_options(*options, push_undo);
-            self.add_rebuild(RebuildFlags::all());
-        }
-
-        if let Some(new_config) = self.config_applied.take() {
-            self.config = new_config;
-            set_locale(&self.config.locale);
-            self.add_rebuild(RebuildFlags::all());
-
-            if self.config.light_mode {
-                ui.global_style_mut(|s| s.visuals = egui::Theme::Light.default_visuals());
-            } else {
-                ui.global_style_mut(|s| s.visuals = egui::Theme::Dark.default_visuals());
-            }
-
-            match self.config.save() {
-                Ok(_) => log::info!("Saved config {:?}", self.config),
-                Err(e) => log::error!("Error saving config {e}"),
-            }
-        }
-
-        if !ui.will_discard() {
-            // Do the actual FBO rendering
-            self.pre_render_egui(ui);
-        }
-    }
-}
-
-const _SHORTCUT_CANCEL: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Escape);
-const SHORTCUT_OK: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Enter);
-const SHORTCUT_FACE_MODE: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::F5);
-const SHORTCUT_FACE_MODE_ALT: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num1);
-const SHORTCUT_EDGE_MODE: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::F6);
-const SHORTCUT_EDGE_MODE_ALT: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num2);
-const SHORTCUT_FLAP_MODE: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::F7);
-const SHORTCUT_FLAP_MODE_ALT: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num3);
-const SHORTCUT_UNDO: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
-const SHORTCUT_ISLAND_LABEL_UP: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::PageUp);
-const SHORTCUT_ISLAND_LABEL_DOWN: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::PageDown);
-const SHORTCUT_ISLAND_LABEL_TOP: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Home);
-const SHORTCUT_ISLAND_LABEL_BOTTOM: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::End);
-const SHORTCUT_TOGGLE_SNAP: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::S);
-const SHORTCUT_REPACK: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::R);
-const SHORTCUT_QUIT: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Q);
-const SHORTCUT_OPEN: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O);
-const SHORTCUT_SAVE: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
-const SHORTCUT_SAVE_AS: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
-    egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
-    egui::Key::S,
-);
-const SHORTCUT_UPDATE_MODEL: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::I);
-const SHORTCUT_PRINTABLE: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::P);
-const SHORTCUT_TOGGLE_X_RAY: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::X);
-const SHORTCUT_TOGGLE_OVERLAP: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::H);
-const SHORTCUT_TOGGLE_PAPER: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::P);
-const SHORTCUT_TOGGLE_TEXTURE: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::T);
-const SHORTCUT_TOGGLE_3D_LINES: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::D);
-const SHORTCUT_TOGGLE_FLAPS: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::B);
-const SHORTCUT_TOGGLE_TEXTS: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::E);
-
-impl GlobalContext {
     fn build_menu_and_shortcuts_egui(&mut self, ui: &mut egui::Ui) -> Option<MenuAction> {
         let mut menu_action = None;
 
@@ -3067,12 +2225,10 @@ impl GlobalContext {
                             if ui.button(tr!("Check for new version")).clicked() {
                                 self.check_version_status = CheckVersionStatus::Checking;
                                 std::thread::spawn({
-                                    let ctx = egui::Context::clone(&ui);
-                                    let idle_tx = self.idle_tx.clone();
+                                    let ctx_proxy = self.ctx_proxy.clone();
                                     move || {
                                         let version = check_version();
-                                        let _ = idle_tx.send(Box::new(|_, this| this.new_version_result(version)));
-                                        ctx.request_repaint();
+                                        ctx_proxy.send(|_, this| this.new_version_result(version));
                                     }
                                 });
                             }
@@ -3781,16 +2937,14 @@ impl GlobalContext {
                         fd.thumbnail_cancellation_guard = Some(CancellationGuard(ct.clone()));
                         std::thread::spawn({
                             let preview_file = preview_file.clone();
-                            let ctx = egui::Context::clone(ui);
-                            let idle_tx = self.idle_tx.clone();
+                            let ctx_proxy = self.ctx_proxy.clone();
                             move || {
                                 let image = load_thumbnail(&preview_file, &ct).ok();
-                                let _ = idle_tx.send(Box::new(move |ctx, this| {
+                                ctx_proxy.send(move |ctx, this| {
                                     if this.thumbnail_loaded_egui(ctx, preview_file, ct, image) {
                                         ctx.request_repaint();
                                     }
-                                }));
-                                ctx.request_repaint();
+                                });
                             }
                         });
                     }
@@ -3916,6 +3070,930 @@ impl GlobalContext {
         self.file_operation = Some(file_operation);
     }
 }
+
+fn render_scene(
+    gl_fixs: &GlFixedObjects,
+    trans_scene: &Transformation3D,
+    view_size: Option<Vector2>,
+    show_textures: bool,
+    gl_model: &GlModel,
+    gl_view: &GlView,
+) {
+    let gl = &gl_fixs.gl;
+
+    let light0 = Vector3::new(-0.5, -0.4, -0.8).normalize() * 0.55;
+    let light1 = Vector3::new(0.8, 0.2, 0.4).normalize() * 0.25;
+
+    let mut u = Uniforms3D {
+        m: trans_scene.persp * trans_scene.view,
+        mnormal: trans_scene.mnormal, // should be transpose of inverse
+        lights: [light0, light1],
+        tex: 0,
+        texturize: 0,
+    };
+    let uline = view_size.map(|view_size| Uniforms3DLine { view_size });
+    unsafe {
+        gl.enable(glow::BLEND);
+        gl.enable(glow::DEPTH_TEST);
+        gl.depth_func(glow::LEQUAL);
+        gl.blend_func_separate(
+            glow::SRC_ALPHA,
+            glow::ONE_MINUS_SRC_ALPHA,
+            glow::ONE,
+            glow::ONE_MINUS_SRC_ALPHA,
+        );
+
+        gl.bind_vertex_array(Some(gl_fixs.vao.id()));
+        if show_textures && let Some(tex) = &gl_model.textures {
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(tex.id()));
+            u.texturize = 1;
+        }
+
+        gl_fixs.prg_scene_solid.draw(
+            &u,
+            (&gl_model.vertices, &gl_view.vertices_sel),
+            glow::TRIANGLES,
+        );
+
+        if view_size.is_some() {
+            gl_fixs.prg_scene_line.draw(
+                (&u, &uline),
+                (
+                    &gl_model.scene_vertices_edge,
+                    &gl_view.scene_vertices_edge_status,
+                ),
+                glow::TRIANGLES,
+            );
+        }
+
+        gl.bind_vertex_array(None);
+    }
+}
+
+fn render_paper(
+    gl_fixs: &GlFixedObjects,
+    ui: &UiSettings,
+    options: &PaperOptions,
+    gl_model: &GlModel,
+    gl_view: &GlView,
+) {
+    let gl = &gl_fixs.gl;
+
+    let mut u = Uniforms2D {
+        m: ui.trans_paper.ortho * ui.trans_paper.mx,
+        tex: 0,
+        texturize: 0,
+        notex_color: Rgba::new(0.75, 0.75, 0.75, 1.0),
+    };
+
+    unsafe {
+        if ui.draw_paper {
+            let bg = options.paper_bg_color.0;
+            gl.clear_color(bg.r, bg.g, bg.b, bg.a);
+            // Out-of-paper area counts as a big imaginary piece, for overlapping purposes.
+            // The stencil starts with 1 and is reduced to 0 when drawing the pages.
+            gl.clear_stencil(1);
+        } else {
+            let bg = options.paper_color.0;
+            gl.clear_color(bg.r, bg.g, bg.b, bg.a);
+            // If pages are not drawn, then out-of-paper doesn't count as an overlap.
+            // The stencil starts with 0 directly
+            gl.clear_stencil(0);
+        }
+        gl.stencil_mask(0xff);
+        gl.stencil_func(glow::ALWAYS, 0, 0);
+        gl.disable(glow::STENCIL_TEST);
+
+        gl.clear(glow::COLOR_BUFFER_BIT | glow::STENCIL_BUFFER_BIT);
+
+        gl.enable(glow::BLEND);
+        gl.blend_func_separate(
+            glow::SRC_ALPHA,
+            glow::ONE_MINUS_SRC_ALPHA,
+            glow::ONE,
+            glow::ONE_MINUS_SRC_ALPHA,
+        );
+
+        gl.bind_vertex_array(Some(gl_fixs.vao.id()));
+        if let (Some(tex), true) = (&gl_model.textures, ui.show_textures) {
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(tex.id()));
+            u.texturize = 1;
+        }
+
+        // The paper
+        if ui.draw_paper {
+            gl.enable(glow::STENCIL_TEST);
+            gl.stencil_op(glow::KEEP, glow::KEEP, glow::ZERO);
+
+            gl_fixs
+                .prg_paper_solid
+                .draw(&u, &gl_view.paper_vertices_page, glow::TRIANGLES);
+
+            gl.disable(glow::STENCIL_TEST);
+
+            gl_fixs
+                .prg_paper_line
+                .draw(&u, &gl_view.paper_vertices_margin, glow::TRIANGLES);
+        }
+
+        // Line Flaps
+        if ui.show_flaps {
+            gl_fixs
+                .prg_paper_line
+                .draw(&u, &gl_view.paper_vertices_flap_edge, glow::TRIANGLES);
+        }
+
+        gl.enable(glow::STENCIL_TEST);
+        gl.stencil_op(glow::KEEP, glow::KEEP, glow::INCR);
+
+        // Solid Flaps
+        if ui.show_flaps {
+            gl_fixs
+                .prg_paper_solid
+                .draw(&u, &gl_view.paper_vertices_flap, glow::TRIANGLES);
+        }
+        gl.disable(glow::STENCIL_TEST);
+
+        // Borders
+        gl_fixs
+            .prg_paper_line
+            .draw(&u, &gl_view.paper_vertices_edge_cut, glow::TRIANGLES);
+
+        gl.enable(glow::STENCIL_TEST);
+
+        // Textured faces
+        gl_fixs.prg_paper_solid.draw(
+            &u,
+            (
+                &gl_model.vertices,
+                &gl_view.vertices_sel,
+                &gl_view.paper_vertices,
+            ),
+            glow::TRIANGLES,
+        );
+
+        gl.disable(glow::STENCIL_TEST);
+
+        // Shadow Flaps
+        u.texturize = 0;
+        if ui.show_flaps {
+            u.notex_color = Rgba::new(0.0, 0.0, 0.0, 0.0);
+            gl_fixs
+                .prg_paper_solid
+                .draw(&u, &gl_view.paper_vertices_shadow_flap, glow::TRIANGLES);
+            u.notex_color = Rgba::new(0.75, 0.75, 0.75, 1.0);
+        }
+
+        // Creases
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_1D, Some(gl_view.tex_fold_mountain.id()));
+
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_1D, Some(gl_view.tex_fold_valley.id()));
+        gl_fixs.prg_paper_line_dash.draw(
+            (&u, &Uniforms2DDash { tex_2: 1 }),
+            (
+                &gl_view.paper_vertices_edge_crease,
+                &gl_view.paper_vertices_edge_kind,
+            ),
+            glow::TRIANGLES,
+        );
+
+        // Selected edge
+        if !gl_view.paper_vertices_edge_sel.is_empty() {
+            gl_fixs
+                .prg_paper_line
+                .draw(&u, &gl_view.paper_vertices_edge_sel, glow::TRIANGLES);
+        }
+
+        // Draw the highlight overlap if "1 < STENCIL"
+        gl.enable(glow::STENCIL_TEST);
+        gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
+
+        if ui.highlight_overlaps {
+            // Draw the overlapped highlight if "1 < STENCIL"
+            let uq = UniformQuad {
+                color: options.paper_highlight_color.to_rgba(),
+            };
+            gl.stencil_func(glow::LESS, 1, 0xff);
+            gl_fixs
+                .prg_quad
+                .draw(&uq, glr::NilVertexAttrib(3), glow::TRIANGLES);
+
+            // Draw the highlight dim if "1 >= STENCIL"
+            let uq = UniformQuad {
+                color: Rgba::new(1.0, 1.0, 1.0, 0.9),
+            };
+            gl.stencil_func(glow::GEQUAL, 1, 0xff);
+            gl_fixs
+                .prg_quad
+                .draw(&uq, glr::NilVertexAttrib(3), glow::TRIANGLES);
+        } else {
+            // If highlight is disabled draw the overlaps anyway, but dimmer, or else it would be invisible
+            let mut color = options.paper_highlight_color.to_rgba();
+            color.a /= 2.0;
+            let uq = UniformQuad { color };
+            gl.stencil_func(glow::LESS, 1, 0xff);
+            gl_fixs
+                .prg_quad
+                .draw(&uq, glr::NilVertexAttrib(3), glow::TRIANGLES);
+        }
+
+        gl.disable(glow::STENCIL_TEST);
+
+        let font_tex = *gl_fixs.font_tex.lock().unwrap();
+        // Draw the texts
+        if let Some(font_tex) = font_tex {
+            if ui.show_texts {
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(font_tex));
+                gl_fixs
+                    .prg_text
+                    .draw(&u, &gl_view.paper_text, glow::TRIANGLES);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Canvas3dStatus {
+    mouse_pos: Vector2,
+    // When a dragging action, the position of the first click
+    mouse_pos_on_drag: Vector2,
+    action: Canvas3dAction,
+    last_click: Instant,
+}
+
+impl Default for Canvas3dStatus {
+    fn default() -> Self {
+        Self {
+            mouse_pos: Vector2::zero(),
+            mouse_pos_on_drag: Vector2::zero(),
+            action: Canvas3dAction::None,
+            last_click: Instant::now(),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    _Other(u8),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Canvas3dAction {
+    // The mouse is nowhere to be seen.
+    None,
+    // The mouse is moved over the canvas without pressing buttons
+    Hovering,
+    // A button has just been clicked
+    Clicked(MouseButton),
+    // A button is held pressed, but without moving
+    Pressed(MouseButton),
+    // A pressed button has been released
+    Released(MouseButton),
+    // A button has just been double-clicked, this replaces the second Clicked.
+    DoubleClicked(MouseButton),
+    // The mouse is being dragged while a button is pressed, it is converted from a Pressed.
+    Dragging(MouseButton),
+    // The Drag has ended (Released is not generated)
+    DragEnd(MouseButton),
+}
+
+fn premultiply_image(img: &mut image::RgbaImage) {
+    for p in img.pixels_mut() {
+        let a = u32::from(p.0[3]);
+        for i in &mut p.0[0..3] {
+            *i = (u32::from(*i) * a / 255) as u8;
+        }
+    }
+}
+
+fn demultiply_image(img: &mut image::RgbaImage) {
+    use std::num::{NonZeroU8, NonZeroU32};
+
+    for p in img.pixels_mut() {
+        let Some(a) = NonZeroU8::new(p.0[3]) else {
+            // If alpha is 0 we don't know the real color (divide by zero).
+            // Common wisdom says to use transparent black, that is (0, 0, 0, 0), but that
+            // may cause dark fringes around edges in some viewers (I suspect they do some blurring or rescaling or something)
+            // and the transparent black gets mixed with non-transparent-non-black pixels.
+            // Since background paper is almost always white, using a white transparent would cause white fringes instead, that are much less noticeable, in general.
+            // If they still annoy you, don't use PDFs for images!
+            p.0 = [255, 255, 255, 0];
+            continue;
+        };
+        let a = NonZeroU32::from(a);
+        for i in &mut p.0[0..3] {
+            *i = (u32::from(*i) * 255 / a).clamp(0, 255) as u8;
+        }
+    }
+}
+
+fn load_image_from_memory(data: &[u8], premultiply: bool) -> Result<image::RgbaImage> {
+    let image = image::load_from_memory_with_format(data, image::ImageFormat::Png)?;
+    let mut image = image.into_rgba8();
+    if premultiply {
+        premultiply_image(&mut image);
+    }
+    Ok(image)
+}
+
+pub fn cut_to_contour(mut cuts: Vec<(Vector2, Vector2)>) -> Vec<Vector2> {
+    // Order the vertices in a closed loop
+    let mut res = Vec::with_capacity(cuts.len());
+    while let Some(mut p) = cuts.pop() {
+        res.push(p.0);
+        while let Some((next, _)) = cuts
+            .iter()
+            .enumerate()
+            .map(|(idx, (v0, _))| (idx, v0.distance2(p.1)))
+            .min_by_key(|(_, a)| TotalF32(*a))
+        {
+            p = cuts.swap_remove(next);
+            res.push(p.0);
+        }
+        // the last point should connect to the first
+    }
+    res
+}
+
+enum TextAlign {
+    Near,
+    Center,
+    Far,
+}
+
+struct PrintableText {
+    size: f32,
+    pos: Vector2,
+    angle: Rad<f32>,
+    align: TextAlign,
+    text: String,
+}
+
+/// Computes the `PrintableText` for an island.
+/// The `contour` can be provided as an optimization.
+fn printable_island_name(
+    papercraft: &Papercraft,
+    i_island: IslandKey,
+    args: &PaperDrawFaceArgs,
+    extra: &PaperDrawFaceArgsExtra,
+) -> PrintableText {
+    let options = papercraft.options();
+    let edge_id_font_size = options.edge_id_font_size * 25.4 / 72.0; // pt to mm
+    let island = papercraft.island_by_key(i_island).unwrap();
+
+    let pos = match options.edge_id_position {
+        // On top (None should not happen)
+        EdgeIdPosition::None | EdgeIdPosition::Outside => {
+            let mut top = vec2(f32::MAX, f32::MAX);
+            let perimeter = papercraft.island_perimeter(i_island);
+            for peri in perimeter.iter() {
+                args.lines_by_cut_info(
+                    extra.cut_info().unwrap(),
+                    peri.i_edge(),
+                    peri.face_sign(),
+                    |p0, _| {
+                        if p0.y < top.y {
+                            top = p0;
+                        }
+                    },
+                );
+            }
+            top - vec2(0.0, edge_id_font_size)
+        }
+        // In the middle
+        EdgeIdPosition::Inside => {
+            let (flat_face, total_area) = papercraft.get_biggest_flat_face(island);
+            // Compute the center of mass of the flat-face, that will be the
+            // weighted mean of the centers of masses of each single face.
+            let center: Vector2 = flat_face
+                .iter()
+                .map(|(i_face, area)| {
+                    let vv: Vector2 = args.vertices_for_face(*i_face).into_iter().sum();
+                    vv * *area
+                })
+                .sum();
+            // Don't forget to divide the center of each triangle by 3!
+            let center = center / total_area / 3.0;
+            center
+        }
+    };
+    PrintableText {
+        size: 2.0 * edge_id_font_size,
+        pos,
+        angle: Rad(0.0),
+        align: TextAlign::Center,
+        text: String::from(island.name()),
+    }
+}
+
+struct TextHelper<'a> {
+    // For now we (ab)use the egui font atlas
+    ui: &'a mut egui::Ui,
+}
+
+impl TextHelper<'_> {
+    fn make_text(&mut self, pt: &PrintableText, vs: &mut Vec<util_gl::MVertexText>) {
+        let ttf = &*MPLUS_FONT_TTF;
+
+        let ui = &mut *self.ui;
+
+        let tex_font_size = 128.0;
+        let font_id = egui::FontId::new(tex_font_size, egui::FontFamily::Proportional);
+
+        let tex_res = ui
+            .tex_manager()
+            .read()
+            .meta(egui::TextureId::default())
+            .unwrap()
+            .resolution;
+
+        let font_scale = ttf.scaler(pt.size);
+        let tex_scale = ttf.scaler(tex_font_size);
+        // x is the advance in tex coordinates
+        let mut x = 0.0;
+        let liga_source = ttf_subset::LigatureSource::default();
+        let width = || font_scale.scale(ttf_subset::measure_text(&pt.text, ttf, liga_source));
+        // x_offset is the horizontal position in mm
+        let x_offset = match pt.align {
+            TextAlign::Near => 0.0,
+            TextAlign::Center => -width() / 2.0,
+            TextAlign::Far => -width(),
+        };
+
+        let matrix =
+            // Position of the whole text
+            Matrix3::from_translation(pt.pos)
+            // Rotation of the whole text
+            * Matrix3::from(cgmath::Matrix2::from_angle(pt.angle))
+            // Alignment of the text
+            * Matrix3::from_translation(vec2(x_offset, 0.0))
+            // The quads use atlas_font metrics, convert to proper font size
+            * Matrix3::from_scale(font_scale.factor() / tex_scale.factor())
+            ;
+
+        let glyphs = ttf_subset::encode_glyphs(&pt.text, ttf, liga_source, None);
+        let mut prev_glyph_id = None;
+        for glyph_id in glyphs {
+            let c = match ttf.unmap_glyph(glyph_id) {
+                Some(ttf_subset::Char(c)) => c,
+                None => continue,
+                /* {
+                    let custom_c = self.font_glyph_inv_map.unmap_glyph(glyph_id);
+                    let ff = ui.get_font(self.font_id);
+                    ff.add_remap_codepoint_to_glyph(
+                        char::from_u32(u32::from(custom_c)).unwrap(),
+                        0,
+                        glyph_id.0 as i32,
+                    );
+                    custom_c
+                } */
+            };
+            let glyph = find_glyph(ui, char::try_from(c as u32).unwrap(), &font_id);
+            if let Some(kern) = prev_glyph_id.and_then(|prev| ttf.kerning(prev, glyph_id)) {
+                x += tex_scale.scale(kern);
+            }
+            // This adjusts the baselline and the x-lead
+            let p0 = glyph.uv_rect.offset;
+            let p1 = p0 + glyph.uv_rect.size;
+            let uv0 = glyph.uv_rect.min;
+            let uv1 = glyph.uv_rect.max;
+            let mut p0 = vec2(p0.x, p0.y);
+            let mut p1 = vec2(p1.x, p1.y);
+            let uv0 = vec2(
+                uv0[0] as f32 / tex_res[0] as f32,
+                uv0[1] as f32 / tex_res[1] as f32,
+            );
+            let uv1 = vec2(
+                uv1[0] as f32 / tex_res[0] as f32,
+                uv1[1] as f32 / tex_res[1] as f32,
+            );
+            p0.x += x;
+            p1.x += x;
+
+            let mut vertices = [
+                util_gl::MVertexText { pos: p0, uv: uv0 },
+                util_gl::MVertexText {
+                    pos: vec2(p1.x, p0.y),
+                    uv: vec2(uv1.x, uv0.y),
+                },
+                util_gl::MVertexText {
+                    pos: vec2(p0.x, p1.y),
+                    uv: vec2(uv0.x, uv1.y),
+                },
+                util_gl::MVertexText {
+                    pos: vec2(p0.x, p1.y),
+                    uv: vec2(uv0.x, uv1.y),
+                },
+                util_gl::MVertexText {
+                    pos: vec2(p1.x, p0.y),
+                    uv: vec2(uv1.x, uv0.y),
+                },
+                util_gl::MVertexText { pos: p1, uv: uv1 },
+            ];
+            for v in &mut vertices {
+                let p = matrix.transform_point(Point2::from_vec(v.pos)).to_vec();
+                v.pos.x = p.x;
+                v.pos.y = p.y;
+            }
+
+            vs.extend(vertices);
+
+            x += tex_scale.scale(ttf.glyph_advance_width(glyph_id));
+            prev_glyph_id = Some(glyph_id);
+        }
+    }
+}
+
+pub fn find_glyph(ctx: &egui::Context, c: char, font_id: &egui::FontId) -> epaint::text::Glyph {
+    let text = c.to_string();
+    let galley =
+        ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text, font_id.clone(), egui::Color32::WHITE));
+    galley.rows[0].row.glyphs[0]
+}
+
+mod filters {
+    use egui_filechooser::{Filter, FilterId, Pattern};
+    use tr::tr;
+
+    const ALL_FILES: FilterId = FilterId(0);
+    const ALL_MODELS: FilterId = FilterId(1);
+    const CRAFT: FilterId = FilterId(2);
+    const WAVEFRONT: FilterId = FilterId(3);
+    const PEPAKURA: FilterId = FilterId(4);
+    const STL: FilterId = FilterId(5);
+    pub const PDF: FilterId = FilterId(6);
+    const SVG: FilterId = FilterId(7);
+    const PNG: FilterId = FilterId(8);
+    const GLTF: FilterId = FilterId(9);
+    pub const SVG_MULTIPAGE: FilterId = FilterId(10);
+
+    pub fn ext(filter: Option<FilterId>) -> Option<&'static str> {
+        let ext = match filter? {
+            CRAFT => "craft",
+            WAVEFRONT => "obj",
+            PEPAKURA => "pdo",
+            STL => "stl",
+            PDF => "pdf",
+            SVG | SVG_MULTIPAGE => "svg",
+            PNG => "png",
+            GLTF => "glb",
+            _ => return None,
+        };
+        Some(ext)
+    }
+
+    pub fn craft() -> Filter {
+        Filter {
+            id: CRAFT,
+            text: tr!("Papercraft") + " (*.craft)",
+            globs: vec![Pattern::new("*.craft").unwrap()],
+        }
+    }
+
+    pub fn all_models() -> Filter {
+        Filter {
+            id: ALL_MODELS,
+            text: tr!("All models") + " (*.obj *.pdo *.stl *.gltf *.glb)",
+            globs: vec![
+                Pattern::new("*.obj").unwrap(),
+                Pattern::new("*.pdo").unwrap(),
+                Pattern::new("*.stl").unwrap(),
+                Pattern::new("*.gltf").unwrap(),
+                Pattern::new("*.glb").unwrap(),
+            ],
+        }
+    }
+
+    pub fn wavefront() -> Filter {
+        Filter {
+            id: WAVEFRONT,
+            text: tr!("Wavefront") + " (*.obj)",
+            globs: vec![Pattern::new("*.obj").unwrap()],
+        }
+    }
+
+    pub fn pepakura() -> Filter {
+        Filter {
+            id: PEPAKURA,
+            text: tr!("Pepakura") + " (*.pdo)",
+            globs: vec![Pattern::new("*.pdo").unwrap()],
+        }
+    }
+
+    pub fn stl() -> Filter {
+        Filter {
+            id: STL,
+            text: tr!("Stl") + " (*.stl)",
+            globs: vec![Pattern::new("*.stl").unwrap()],
+        }
+    }
+
+    pub fn gltf() -> Filter {
+        Filter {
+            id: GLTF,
+            text: tr!("glTF") + " (*.glb *.gltf)",
+            globs: vec![
+                Pattern::new("*.glb").unwrap(),
+                Pattern::new("*.gltf").unwrap(),
+            ],
+        }
+    }
+
+    pub fn pdf() -> Filter {
+        Filter {
+            id: PDF,
+            text: tr!("PDF documents") + " (*.pdf)",
+            globs: vec![Pattern::new("*.pdf").unwrap()],
+        }
+    }
+
+    pub fn svg() -> Filter {
+        Filter {
+            id: SVG,
+            text: tr!("SVG images") + " (*.svg)",
+            globs: vec![Pattern::new("*.svg").unwrap()],
+        }
+    }
+
+    pub fn svg_multipage() -> Filter {
+        Filter {
+            id: SVG_MULTIPAGE,
+            text: tr!("Inkscape SVG multipage") + " (*.svg)",
+            globs: vec![Pattern::new("*.svg").unwrap()],
+        }
+    }
+
+    pub fn png() -> Filter {
+        Filter {
+            id: PNG,
+            text: tr!("PNG images") + " (*.png)",
+            globs: vec![Pattern::new("*.png").unwrap()],
+        }
+    }
+
+    pub fn all_files() -> Filter {
+        Filter {
+            id: ALL_FILES,
+            text: tr!("All files"),
+            globs: vec![],
+        }
+    }
+}
+
+static MAX_ANTIALIAS: LazyLock<i32> = LazyLock::new(|| {
+    std::env::var("PAPERCRAFT_ANTIALIAS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(i32::MAX)
+});
+
+fn renderbuffer_storage_antialias<T: glr::BinderFBOTarget>(
+    gl: &GlContext,
+    width: i32,
+    height: i32,
+    fbo: &glr::BinderFramebufferT<T>,
+    rbos: &[(&glr::Renderbuffer, u32)],
+) -> i32 {
+    unsafe {
+        let rb_binder = BinderRenderbuffer::bind(rbos[0].0);
+        for samples in MULTISAMPLES {
+            gl.get_error(); //clear error
+            if *samples > *MAX_ANTIALIAS {
+                continue;
+            }
+
+            for (rbo, internal_format) in rbos {
+                rb_binder.rebind(rbo);
+                gl.renderbuffer_storage_multisample(
+                    rb_binder.target(),
+                    *samples,
+                    *internal_format,
+                    width,
+                    height,
+                );
+            }
+            if gl.get_error() == 0
+                && gl.check_framebuffer_status(fbo.target()) == glow::FRAMEBUFFER_COMPLETE
+            {
+                log::debug!("antialias samples {}", *samples);
+                return *samples;
+            }
+        }
+
+        for (rbo, internal_format) in rbos {
+            rb_binder.rebind(rbo);
+            gl.renderbuffer_storage(rb_binder.target(), *internal_format, width, height);
+        }
+        log::debug!("antialias samples 0");
+        0
+    }
+}
+
+fn check_version() -> Result<(Version, String)> {
+    let cli = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+
+    let req = cli
+        .get("https://github.com/rodrigorc/papercraft/releases/latest")
+        .build()?;
+    let res = cli.execute(req)?.error_for_status()?;
+    if !res.status().is_redirection() {
+        log::warn!("Version check: expected a redirect, got {}", res.status());
+        anyhow::bail!(tr!("Unknown version"));
+    }
+    let location = res
+        .headers()
+        .get(&reqwest::header::LOCATION)
+        .ok_or_else(|| {
+            log::warn!("Version check: no location header");
+            anyhow::anyhow!(tr!("Unknown version"))
+        })?
+        .to_str()?;
+    log::info!("Latest release at {location}");
+    let slash = location.rfind('/').ok_or_else(|| {
+        log::warn!("Version check: no version in '{location}'");
+        anyhow::anyhow!(tr!("Unknown version"))
+    })?;
+    let version = &location[slash + 1..];
+    let version = version.strip_prefix("v").unwrap_or(version);
+    Ok((Version::new(version), String::from(location)))
+}
+
+impl eframe::App for GlobalContext {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        while let Ok(f) = self.idle_rx.try_recv() {
+            f(ctx, self);
+        }
+
+        if let Some(window) = frame.winit_window() {
+            if let Some(new_title) = self.updated_title() {
+                window.set_title(new_title);
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let mut menu_action = egui::Panel::top("menu")
+            .show(ui, |ui| self.build_menu_and_shortcuts_egui(ui))
+            .inner;
+
+        self.build_toolbar_egui(ui);
+
+        self.build_statusbar_egui(ui);
+
+        // The main area
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            let width = ui.available_width();
+
+            egui::Panel::left("scene")
+                .resizable(true)
+                .default_size(width / 2.0)
+                .size_range(80.0..=width - 80.0)
+                .frame(egui::Frame::canvas(ui.style()))
+                .show(ui, |ui| {
+                    ui.take_available_space();
+                    self.build_scene_egui(ui);
+                });
+
+            egui::CentralPanel::no_frame()
+                .frame(egui::Frame::canvas(ui.style()))
+                .show(ui, |ui| {
+                    ui.take_available_space();
+                    self.build_paper_egui(ui);
+                });
+        });
+
+        self.build_about_egui(ui);
+        self.build_config_dialog_egui(ui);
+        self.build_options_dialog_egui(ui);
+        self.build_modal_error_message_egui(ui);
+        self.build_modal_file_dialog_egui(ui);
+        self.build_modal_file_action_egui(ui);
+        self.build_confirm_message_egui(ui, &mut menu_action);
+
+        if let Some(menu_action) = menu_action {
+            self.run_menu_action_egui(menu_action);
+        }
+
+        match self.quit_requested {
+            Some(WithConfirm::Confirmed) => {
+                ui.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(WithConfirm::Requested) => {
+                self.quit_requested = None;
+                self.open_confirmation_dialog_egui(
+                    &tr!("Quit?"),
+                    &tr!("The model has not been saved, continue anyway?"),
+                    MenuAction::Quit(WithConfirm::Confirmed),
+                );
+            }
+            None => {}
+        }
+
+        // Don't close unless it is explicitly allowed
+        if self.quit_requested != Some(WithConfirm::Confirmed)
+            && ui.input(|i| i.viewport().close_requested())
+        {
+            self.quit_requested = Some(self.check_modified());
+            ui.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+
+        if let Some((options, push_undo)) = self.options_applied.take() {
+            self.set_papercraft_options(*options, push_undo);
+            self.add_rebuild(RebuildFlags::all());
+        }
+
+        if let Some(new_config) = self.config_applied.take() {
+            self.config = new_config;
+            set_locale(&self.config.locale);
+            self.add_rebuild(RebuildFlags::all());
+
+            if self.config.light_mode {
+                ui.global_style_mut(|s| s.visuals = egui::Theme::Light.default_visuals());
+            } else {
+                ui.global_style_mut(|s| s.visuals = egui::Theme::Dark.default_visuals());
+            }
+
+            match self.config.save() {
+                Ok(_) => log::info!("Saved config {:?}", self.config),
+                Err(e) => log::error!("Error saving config {e}"),
+            }
+        }
+
+        if !ui.will_discard() {
+            // Do the actual FBO rendering
+            self.pre_render_egui(ui);
+        }
+    }
+}
+
+const _SHORTCUT_CANCEL: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Escape);
+const SHORTCUT_OK: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Enter);
+const SHORTCUT_FACE_MODE: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::F5);
+const SHORTCUT_FACE_MODE_ALT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num1);
+const SHORTCUT_EDGE_MODE: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::F6);
+const SHORTCUT_EDGE_MODE_ALT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num2);
+const SHORTCUT_FLAP_MODE: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::F7);
+const SHORTCUT_FLAP_MODE_ALT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num3);
+const SHORTCUT_UNDO: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
+const SHORTCUT_ISLAND_LABEL_UP: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::PageUp);
+const SHORTCUT_ISLAND_LABEL_DOWN: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::PageDown);
+const SHORTCUT_ISLAND_LABEL_TOP: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Home);
+const SHORTCUT_ISLAND_LABEL_BOTTOM: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::End);
+const SHORTCUT_TOGGLE_SNAP: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::S);
+const SHORTCUT_REPACK: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::R);
+const SHORTCUT_QUIT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Q);
+const SHORTCUT_OPEN: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O);
+const SHORTCUT_SAVE: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
+const SHORTCUT_SAVE_AS: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
+    egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+    egui::Key::S,
+);
+const SHORTCUT_UPDATE_MODEL: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::I);
+const SHORTCUT_PRINTABLE: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::P);
+const SHORTCUT_TOGGLE_X_RAY: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::X);
+const SHORTCUT_TOGGLE_OVERLAP: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::H);
+const SHORTCUT_TOGGLE_PAPER: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::P);
+const SHORTCUT_TOGGLE_TEXTURE: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::T);
+const SHORTCUT_TOGGLE_3D_LINES: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::D);
+const SHORTCUT_TOGGLE_FLAPS: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::B);
+const SHORTCUT_TOGGLE_TEXTS: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::E);
 
 bitflags::bitflags! {
     pub struct KeyMod: u8 {

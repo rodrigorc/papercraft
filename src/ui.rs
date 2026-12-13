@@ -484,6 +484,8 @@ impl PaperDrawFaceArgs {
             .filter_map(move |(line, ek)| (*ek == kind).then_some(line))
             .map(|s| (s.p0, s.p1))
     }
+
+    #[allow(dead_code)]
     pub fn vertices_for_face(&self, i_face: FaceIndex) -> [Vector2; 3] {
         let i0 = 3 * usize::from(i_face);
         [
@@ -492,6 +494,7 @@ impl PaperDrawFaceArgs {
             self.vertices[i0 + 2].pos_2d,
         ]
     }
+
     pub fn lines_by_cut_info<F>(
         &self,
         cut_info: &[CutInfo],

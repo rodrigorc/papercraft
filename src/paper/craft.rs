@@ -500,7 +500,7 @@ pub struct FlapEdgeData {
     i_edge: EdgeIndex,
     face_sign: bool,
     // Do not assume that these coordinates are the real ones in the paper, the movement of the island is not tracked.
-    p0: Vector2,
+    pub p0: Vector2,
     p1: Vector2,
 }
 
@@ -522,6 +522,14 @@ impl FlapEdgeData {
 
 type FlatFaceFlapDimensions = FxHashMap<(FaceIndex, EdgeIndex), FlapGeom>;
 
+#[derive(Clone)]
+pub struct Perimeter {
+    pub mx_inv: Matrix3,
+    pub edges: Rc<[FlapEdgeData]>,
+    // The polylabel (optimal point inside the polygon to place a label), is seldom needed, we compute it lazily
+    pub polylabel: Rc<std::cell::Cell<Option<Vector2>>>,
+}
+
 #[derive(Default)]
 struct Memoization {
     // This depends on the options, because of the scale, but not on the islands,
@@ -536,7 +544,7 @@ struct Memoization {
     flat_face_flap_dimensions: RefCell<FxHashMap<IslandKey, FlatFaceFlapDimensions>>,
 
     // This depends on the islands, but not on the options
-    island_perimeters: RefCell<FxHashMap<IslandKey, Rc<[FlapEdgeData]>>>,
+    island_perimeters: RefCell<FxHashMap<IslandKey, Perimeter>>,
 
     // This is computed directly from island_perimeters
     matching_edges: RefCell<FxHashMap<IslandKey, Rc<[EdgeIndex]>>>,
@@ -907,7 +915,7 @@ impl Papercraft {
 
     pub fn island_is_self_intersecting(&self, island_key: IslandKey) -> bool {
         let perimeter = self.island_perimeter(island_key);
-        let mut edges: Vec<_> = perimeter.iter().map(|p| (p.p0, p.p1)).collect();
+        let mut edges: Vec<_> = perimeter.edges.iter().map(|p| (p.p0, p.p1)).collect();
         util_3d::self_instersect_polygon(&mut edges)
     }
 
@@ -1788,49 +1796,42 @@ impl Papercraft {
         }
         page + 1
     }
-    // Returns the ((face, area), total_area)
-    pub fn get_biggest_flat_face(&self, island: &Island) -> (Vec<(FaceIndex, f32)>, f32) {
-        let mut biggest_face = None;
-        let mut visited = FxHashSet::<FaceIndex>::default();
-        let _ = self.traverse_faces_no_matrix(island, |i_face| {
-            if !visited.contains(&i_face) {
-                let flat_face = self.get_flat_faces(i_face);
-                visited.extend(&flat_face);
-                // Compute the area of the flat-face
-                let with_area: Vec<_> = flat_face
-                    .iter()
-                    .copied()
-                    .map(|i_face| (i_face, self.model().face_area(i_face)))
-                    .collect();
-                let total_area: f32 = with_area.iter().map(|(_, a)| a).sum();
-                if !biggest_face
-                    .as_ref()
-                    .is_some_and(|(_, prev_area)| *prev_area > total_area)
-                {
-                    biggest_face = Some((with_area, total_area));
-                }
-            }
-            ControlFlow::Continue(())
-        });
-        biggest_face.unwrap()
-    }
 
     // Returns the island perimeter in paper size, but, beware! with an arbitrary position
-    pub fn island_perimeter(&self, island_key: IslandKey) -> Rc<[FlapEdgeData]> {
+    pub fn island_perimeter(&self, island_key: IslandKey) -> Perimeter {
         use std::collections::hash_map::Entry::*;
 
         let mut memo = self.memo.island_perimeters.borrow_mut();
         match memo.entry(island_key) {
             Occupied(o) => {
                 let peri = o.get();
-                Rc::clone(peri)
+                peri.clone()
             }
             Vacant(v) => {
                 let peri = self.island_perimeter_internal(island_key);
                 let peri = v.insert(peri);
-                Rc::clone(peri)
+                peri.clone()
             }
         }
+    }
+
+    pub fn island_polylabel(&self, island_key: IslandKey) -> Vector2 {
+        let peri = self.island_perimeter(island_key);
+        let polylabel = match peri.polylabel.get() {
+            Some(pl) => pl,
+            None => {
+                // This is computed lazily
+                let points: Vec<Vector2> = peri.edges.iter().map(|e| e.p0).collect();
+                let pl = util_3d::polylabel_simple(&points, 0.1);
+                peri.polylabel.set(Some(pl));
+                pl
+            }
+        };
+
+        let m2 = self.island_by_key(island_key).unwrap().matrix();
+        let m = m2 * peri.mx_inv;
+
+        m.transform_point(Point2::from_vec(polylabel)).to_vec()
     }
 
     pub fn matching_edges(&self, island_key: IslandKey) -> Rc<[EdgeIndex]> {
@@ -1850,7 +1851,7 @@ impl Papercraft {
         }
     }
 
-    fn island_perimeter_internal(&self, island_key: IslandKey) -> Rc<[FlapEdgeData]> {
+    fn island_perimeter_internal(&self, island_key: IslandKey) -> Perimeter {
         let island = self.island_by_key(island_key).unwrap();
         let scale = self.options.scale;
 
@@ -1860,7 +1861,8 @@ impl Papercraft {
             ControlFlow::Continue(())
         });
 
-        self.island_contour(island_key)
+        let edges: Rc<[FlapEdgeData]> = self
+            .island_contour(island_key)
             .into_iter()
             .map(|(i_edge, face_sign)| {
                 let edge = &self.model[i_edge];
@@ -1881,7 +1883,13 @@ impl Papercraft {
                     p1: tr(i_v1),
                 }
             })
-            .collect()
+            .collect();
+
+        Perimeter {
+            mx_inv: island.matrix().invert().unwrap_or(Matrix3::identity()),
+            edges,
+            polylabel: Rc::new(std::cell::Cell::new(None)),
+        }
     }
 
     fn matching_edges_internal(&self, island_key: IslandKey) -> Rc<[EdgeIndex]> {
@@ -1892,12 +1900,14 @@ impl Papercraft {
         // to the paper, both edges are almost overlapping.
         // Currently the threshold for matching edges is hardcoded to 1mm.
         perimeter
+            .edges
             .iter()
             .filter_map(|d| {
                 if d.face_sign {
                     return None;
                 }
                 let d2 = perimeter
+                    .edges
                     .iter()
                     .find(|d2| d2.i_edge == d.i_edge && d2.face_sign)?;
 
@@ -1922,6 +1932,7 @@ impl Papercraft {
         let edge = &self.model[i_edge];
         let face_sign = edge.face_sign(i_face_a);
         let base_on_paper = perimeter
+            .edges
             .iter()
             .position(|e| i_edge == e.i_edge && face_sign == e.face_sign);
 
@@ -1930,27 +1941,28 @@ impl Papercraft {
             return SelfCollisionPerimeter::default();
         };
 
-        let base = &perimeter[perimeter_egde_base];
+        let base = &perimeter.edges[perimeter_egde_base];
         let base = (base.p0, base.p1);
 
         // Get the order of the contour edges
         let Some(base_pos) = perimeter
+            .edges
             .iter()
             .position(|flap| flap.i_edge == i_edge && flap.face_sign == edge.face_sign(i_face_a))
         else {
             // should not happen
             return SelfCollisionPerimeter::default();
         };
-        let prev_index = (base_pos + perimeter.len() - 1) % perimeter.len();
-        let next_index = (base_pos + 1) % perimeter.len();
-        let prev_flap = &perimeter[prev_index];
-        let next_flap = &perimeter[next_index];
+        let prev_index = (base_pos + perimeter.edges.len() - 1) % perimeter.edges.len();
+        let next_index = (base_pos + 1) % perimeter.edges.len();
+        let prev_flap = &perimeter.edges[prev_index];
+        let next_flap = &perimeter.edges[next_index];
 
         let angle_0 = Rad::turn_div_2() - (base.1 - base.0).angle(next_flap.p1 - next_flap.p0);
         let angle_1 = Rad::turn_div_2() - (prev_flap.p1 - prev_flap.p0).angle(base.1 - base.0);
 
         SelfCollisionPerimeter {
-            perimeter,
+            perimeter: perimeter.edges,
             perimeter_egde_base,
             angle_0: (angle_0, next_index),
             angle_1: (angle_1, prev_index),

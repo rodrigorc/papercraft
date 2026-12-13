@@ -4207,7 +4207,7 @@ fn printable_island_name(
         EdgeIdPosition::None | EdgeIdPosition::Outside => {
             let mut top = vec2(f32::MAX, f32::MAX);
             let perimeter = papercraft.island_perimeter(i_island);
-            for peri in perimeter.iter() {
+            for peri in perimeter.edges.iter() {
                 args.lines_by_cut_info(
                     extra.cut_info().unwrap(),
                     peri.i_edge(),
@@ -4223,19 +4223,8 @@ fn printable_island_name(
         }
         // In the middle
         EdgeIdPosition::Inside => {
-            let (flat_face, total_area) = papercraft.get_biggest_flat_face(island);
-            // Compute the center of mass of the flat-face, that will be the
-            // weighted mean of the centers of masses of each single face.
-            let center: Vector2 = flat_face
-                .iter()
-                .map(|(i_face, area)| {
-                    let vv: Vector2 = args.vertices_for_face(*i_face).into_iter().sum();
-                    vv * *area
-                })
-                .sum();
-            // Don't forget to divide the center of each triangle by 3!
-            let center = center / total_area / 3.0;
-            center + vec2(0.0, edge_id_font_size)
+            let center = papercraft.island_polylabel(i_island);
+            center + vec2(0.0, edge_id_font_size / 2.0)
         }
     };
     PrintableText {

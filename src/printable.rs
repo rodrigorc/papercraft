@@ -486,9 +486,9 @@ impl GlobalContext {
         )?;
         for (idx, (i_island, lines)) in lines_by_island.iter().enumerate() {
             let perimeter = self.data.papercraft().island_perimeter(*i_island);
-            let mut contour_points = Vec::with_capacity(perimeter.len());
+            let mut contour_points = Vec::with_capacity(perimeter.edges.len());
             let mut touching = false;
-            for peri in perimeter.iter() {
+            for peri in perimeter.edges.iter() {
                 lines.lines_by_cut_info(
                     extra.cut_info().unwrap(),
                     peri.i_edge(),

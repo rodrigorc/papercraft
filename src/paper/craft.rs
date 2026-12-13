@@ -537,6 +537,7 @@ pub struct Perimeter {
     pub edges: Rc<[FlapEdgeData]>,
     // The polylabel (optimal point inside the polygon to place a label), is seldom needed, we compute it lazily
     pub polylabel: Rc<std::cell::Cell<Option<Vector2>>>,
+    pub polylabel_distance: Rc<std::cell::Cell<Option<f32>>>,
 }
 
 #[derive(Default)]
@@ -1823,23 +1824,74 @@ impl Papercraft {
         }
     }
 
+    /// Determines the point for the island label by finding the most edge distant point
+    /// of all individual faces
     pub fn island_polylabel(&self, island_key: IslandKey) -> Vector2 {
         let peri = self.island_perimeter(island_key);
-        let polylabel = match peri.polylabel.get() {
-            Some(pl) => pl,
-            None => {
+        let (polylabel, _) = match (peri.polylabel.get(), peri.polylabel_distance.get()) {
+            (Some(pl), Some(distance)) => (pl, distance),
+            _ => {
                 // This is computed lazily
-                let points: Vec<Vector2> = peri.edges.iter().map(|e| e.p0).collect();
-                let pl = util_3d::polylabel_simple(&points, 0.1);
+                let island = self.island_by_key(island_key).unwrap();
+                let (pl, distance) = self.island_polylabel_by_polygons(island);
                 peri.polylabel.set(Some(pl));
-                pl
+                peri.polylabel_distance.set(Some(distance));
+                (pl, distance)
             }
         };
 
         let m2 = self.island_by_key(island_key).unwrap().matrix();
         let m = m2 * peri.mx_inv;
-
         m.transform_point(Point2::from_vec(polylabel)).to_vec()
+    }
+
+    fn island_polylabel_by_polygons(&self, island: &Island) -> (Vector2, f32) {
+        let mut best = None;
+        let mut visited = FxHashSet::default();
+        let _ = self.traverse_faces(island, |i_face, _, mx| {
+            if !visited.insert(i_face) {
+                return ControlFlow::Continue(());
+            }
+
+            let (verts, faces) = self.polygon_verts_for_flat_face(i_face);
+            visited.extend(faces);
+            let (point, distance) = util_3d::polylabel_simple(&verts, 0.1);
+            let point = mx.transform_point(Point2::from_vec(point)).to_vec();
+            if best
+                .as_ref()
+                .is_none_or(|(_, best_distance)| distance > *best_distance)
+            {
+                best = Some((point, distance));
+            }
+            ControlFlow::Continue(())
+        });
+        best.unwrap()
+    }
+
+    fn polygon_verts_for_flat_face(
+        &self,
+        i_face: FaceIndex,
+    ) -> (Vec<Vector2>, FxHashSet<FaceIndex>) {
+        let flat_face = self.get_flat_faces_with_matrix(i_face);
+        let faces = flat_face.keys().copied().collect();
+        let scale = self.options.scale;
+        let points = self
+            .flat_face_contour(i_face)
+            .into_iter()
+            .map(|(i_edge, face_sign)| {
+                let edge = &self.model[i_edge];
+                let i_face = edge.face_by_sign(face_sign).unwrap();
+                let face = &self.model[i_face];
+                let (i_v0, _) = face.vertices_of_edge(i_edge).unwrap();
+                let plane = self.model.face_plane(face);
+                let v = &self.model[i_v0];
+                let p = plane.project(&v.pos(), scale);
+                flat_face[&i_face]
+                    .transform_point(Point2::from_vec(p))
+                    .to_vec()
+            })
+            .collect();
+        (points, faces)
     }
 
     pub fn matching_edges(&self, island_key: IslandKey) -> Rc<[EdgeIndex]> {
@@ -1897,6 +1949,7 @@ impl Papercraft {
             mx_inv: island.matrix().invert().unwrap_or(Matrix3::identity()),
             edges,
             polylabel: Rc::new(std::cell::Cell::new(None)),
+            polylabel_distance: Rc::new(std::cell::Cell::new(None)),
         }
     }
 

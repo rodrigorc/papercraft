@@ -41,10 +41,11 @@ impl Ord for PolyCell {
     }
 }
 
-/// Computes the inner point farthest from a simple polygon `contour`.
-pub fn polylabel_simple(contour: &[Vector2], precision: f32) -> Vector2 {
+/// Computes the inner point farthest from a simple polygon `contour`,
+/// together with its distance from the contour.
+pub fn polylabel_simple(contour: &[Vector2], precision: f32) -> (Vector2, f32) {
     if contour.len() < 3 {
-        return vec2(0.0, 0.0);
+        return (vec2(0.0, 0.0), 0.0);
     }
 
     let (min, max) = super::bounding_box_2d(contour.iter().copied());
@@ -52,7 +53,7 @@ pub fn polylabel_simple(contour: &[Vector2], precision: f32) -> Vector2 {
     let width = max.x - min.x;
     let height = max.y - min.y;
     if width <= 0.0 || height <= 0.0 {
-        return (min + max) / 2.0;
+        return ((min + max) / 2.0, 0.0);
     }
 
     let cell_size = width.min(height);
@@ -94,7 +95,7 @@ pub fn polylabel_simple(contour: &[Vector2], precision: f32) -> Vector2 {
         queue.push(PolyCell::new(cell.p + vec2(h, h), h, &contour));
     }
 
-    best_cell.p
+    (best_cell.p, best_cell.d)
 }
 
 fn centroid_cell(pts: &[Vector2]) -> PolyCell {

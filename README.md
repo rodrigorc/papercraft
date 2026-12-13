@@ -171,6 +171,12 @@ There are currently four formats for the printable document:
     * One hidden layer with the folds: one sublayer with the _valleys_ another with the _mountains_.
 * Inkscape SVG multipage: Inkscape implements a SVG extension that does support multiple pages in the same file. If you open such a file in other SVG viewer you'll probably only see the first page. It has the same layers than the previous SVG format, but repeated for every page.
 
+#### A note about SVG and fonts
+
+While PDF files can have embedded fonts, with SVG that is not usually the case, you are expected to have the proper fonts installed or the image viewer will use a substitution.
+
+Currently, the font used is always `M PLUS 1p`. If you want faithful SVG renderings, you can get it from [here][MPLUS1] and install it in your system.
+
 ### View/Textures
 
 Hides/shows the texture from 3D and 2D views. It may be easier to see the geometry. It will not affect the printable document.
@@ -201,3 +207,4 @@ Note that some overlapping in flaps is perfectly acceptable, you just cut throug
 [PIKACHU]: https://www.printables.com/model/243-low-poly-pikachu
 [TAG]: https://github.com/rodrigorc/papercraft/releases/latest
 [MESA_BIN]: https://github.com/mmozeiko/build-mesa/releases
+[MPLUS1]: https://fonts.google.com/specimen/M+PLUS+1

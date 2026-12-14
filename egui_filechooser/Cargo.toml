@@ -13,3 +13,6 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 time = { version = "0.3", features = ["local-offset"] }
 tr = { version = "0.1.10", default-features = false }
 bitflags = "2.13.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = ["Win32_Storage_FileSystem"] }

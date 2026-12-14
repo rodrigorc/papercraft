@@ -81,6 +81,15 @@ pub enum EdgeStatus {
     SoftHidden,
 }
 
+impl EdgeStatus {
+    pub fn is_hidden(&self) -> bool {
+        match self {
+            EdgeStatus::Hidden | EdgeStatus::SoftHidden => true,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Default, Debug, Copy, Clone, Eq, PartialEq)]
 pub enum FlapStyle {
     Textured,
@@ -559,12 +568,11 @@ impl Memoization {
     }
     fn invalidate_islands(&self, islands: &[IslandKey]) {
         self.island_by_face.borrow_mut().clear();
+        self.flat_face_flap_dimensions.borrow_mut().clear();
 
-        let mut flat_face_flap_dimensions = self.flat_face_flap_dimensions.borrow_mut();
         let mut island_perimeters = self.island_perimeters.borrow_mut();
         let mut matching_edges = self.matching_edges.borrow_mut();
         for island in islands {
-            flat_face_flap_dimensions.remove(island);
             island_perimeters.remove(island);
             matching_edges.remove(island);
         }
@@ -1608,7 +1616,7 @@ impl Papercraft {
                     .get_flat_faces(i_face)
                     .into_iter()
                     .flat_map(|f| self.model[f].vertices_with_edges())
-                    .filter(|(_, _, e)| self.edge_status(*e) != EdgeStatus::Hidden)
+                    .filter(|(_, _, e)| !self.edge_status(*e).is_hidden())
                     .collect();
 
                 if n_faces != 2 {
@@ -2001,14 +2009,12 @@ impl Papercraft {
         let first = face
             .index_edges()
             .into_iter()
-            .find(|&i_e| self.edge_status(i_e) != EdgeStatus::Hidden);
+            .find(|&i_e| !self.edge_status(i_e).is_hidden());
 
         let Some(i_edge) = first else {
             return OrderedContour::default();
         };
-        self.extend_contour(i_face, i_edge, |i_e| {
-            self.edge_status(i_e) != EdgeStatus::Hidden
-        })
+        self.extend_contour(i_face, i_edge, |i_e| !self.edge_status(i_e).is_hidden())
     }
 
     fn extend_contour(
@@ -2177,10 +2183,7 @@ impl TraverseFacePolicy for FlatTraverseFace<'_> {
     type State = ();
 
     fn cross_edge(&self, i_edge: EdgeIndex) -> bool {
-        match self.0.edge_status(i_edge) {
-            EdgeStatus::Joined | EdgeStatus::Cut(_) => false,
-            EdgeStatus::Hidden | EdgeStatus::SoftHidden => true,
-        }
+        self.0.edge_status(i_edge).is_hidden()
     }
 }
 
@@ -2190,10 +2193,7 @@ impl TraverseFacePolicy for FlatTraverseFaceWithMatrix<'_> {
     type State = Matrix3;
 
     fn cross_edge(&self, i_edge: EdgeIndex) -> bool {
-        match self.0.edge_status(i_edge) {
-            EdgeStatus::Joined | EdgeStatus::Cut(_) => false,
-            EdgeStatus::Hidden | EdgeStatus::SoftHidden => true,
-        }
+        self.0.edge_status(i_edge).is_hidden()
     }
 
     fn next_state(

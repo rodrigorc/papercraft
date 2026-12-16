@@ -64,15 +64,15 @@ pub fn polylabel_simple(contour: &[Vector2], precision: f32) -> (Vector2, f32) {
     while x < max.x {
         let mut y = min.y;
         while y < max.y {
-            queue.push(PolyCell::new(vec2(x + h, y + h), h, &contour));
+            queue.push(PolyCell::new(vec2(x + h, y + h), h, contour));
             y += cell_size;
         }
         x += cell_size;
     }
 
     // Seed with polygon centroid; if it falls outside (e.g. a concave shape), compare with bbox center
-    let mut best_cell = centroid_cell(&contour);
-    let bbox_cell = PolyCell::new(min + vec2(width / 2.0, height / 2.0), 0.0, &contour);
+    let mut best_cell = centroid_cell(contour);
+    let bbox_cell = PolyCell::new(min + vec2(width / 2.0, height / 2.0), 0.0, contour);
     if bbox_cell.d > best_cell.d {
         best_cell = bbox_cell;
     }
@@ -89,10 +89,10 @@ pub fn polylabel_simple(contour: &[Vector2], precision: f32) -> (Vector2, f32) {
         }
 
         h = cell.h / 2.0;
-        queue.push(PolyCell::new(cell.p + vec2(-h, -h), h, &contour));
-        queue.push(PolyCell::new(cell.p + vec2(h, -h), h, &contour));
-        queue.push(PolyCell::new(cell.p + vec2(-h, h), h, &contour));
-        queue.push(PolyCell::new(cell.p + vec2(h, h), h, &contour));
+        queue.push(PolyCell::new(cell.p + vec2(-h, -h), h, contour));
+        queue.push(PolyCell::new(cell.p + vec2(h, -h), h, contour));
+        queue.push(PolyCell::new(cell.p + vec2(-h, h), h, contour));
+        queue.push(PolyCell::new(cell.p + vec2(h, h), h, contour));
     }
 
     (best_cell.p, best_cell.d)

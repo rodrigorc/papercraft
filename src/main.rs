@@ -4076,17 +4076,14 @@ impl imgui::UiBuilder for Box<GlobalContext> {
                 self.run_mouse_actions(ui);
                 self.run_file_dialog_modal(ui);
 
-                match self.quit_requested {
-                    Some(WithConfirm::Requested) => {
-                        self.quit_requested = None;
-                        self.open_confirmation_dialog(
-                            ui,
-                            &tr!("Quit?"),
-                            &tr!("The model has not been saved, continue anyway?"),
-                            MenuAction::Quit(WithConfirm::Confirmed),
-                        );
-                    }
-                    _ => (),
+                if let Some(WithConfirm::Requested) = self.quit_requested {
+                    self.quit_requested = None;
+                    self.open_confirmation_dialog(
+                        ui,
+                        &tr!("Quit?"),
+                        &tr!("The model has not been saved, continue anyway?"),
+                        MenuAction::Quit(WithConfirm::Confirmed),
+                    );
                 }
             });
 

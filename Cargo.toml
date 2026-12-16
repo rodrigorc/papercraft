@@ -15,7 +15,6 @@ lto = true
 [lints.clippy]
 semicolon_if_nothing_returned = "warn"
 unnecessary_semicolon = "warn"
-map_unwrap_or = "warn"
 single_match_else = "warn"
 dbg_macro = "warn"
 get_unwrap = "warn"

@@ -759,7 +759,7 @@ impl CharMap {
         let range = self
             .segments
             .first()
-            .map_or_else(|| RangeInclusive { start: 1, last: 0 }, |seg| seg.range)
+            .map_or(RangeInclusive { start: 1, last: 0 }, |seg| seg.range)
             .into_iter();
         CharMapIter {
             cmap: self,

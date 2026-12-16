@@ -83,10 +83,7 @@ pub enum EdgeStatus {
 
 impl EdgeStatus {
     pub fn is_hidden(&self) -> bool {
-        match self {
-            EdgeStatus::Hidden | EdgeStatus::SoftHidden => true,
-            _ => false,
-        }
+        matches!(self, EdgeStatus::Hidden | EdgeStatus::SoftHidden)
     }
 }
 

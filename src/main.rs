@@ -2667,7 +2667,6 @@ impl GlobalContext {
             MenuAction::ImportModel(WithConfirm::Confirmed) => {
                 let mut chooser = filechooser::FileChooser::new();
                 let _ = chooser.set_path(&self.last_path);
-                chooser.add_flags(filechooser::Flags::MUST_EXIST);
                 chooser.add_filter(filters::all_models());
                 chooser.add_filter(filters::wavefront());
                 chooser.add_filter(filters::pepakura());
@@ -2697,7 +2696,6 @@ impl GlobalContext {
             MenuAction::UpdateModel(WithConfirm::Confirmed) => {
                 let mut chooser = filechooser::FileChooser::new();
                 let _ = chooser.set_path(&self.last_path);
-                chooser.add_flags(filechooser::Flags::MUST_EXIST);
                 chooser.add_filter(filters::all_models());
                 chooser.add_filter(filters::wavefront());
                 chooser.add_filter(filters::pepakura());

@@ -208,7 +208,7 @@ impl easy_imgui_window::Application for Box<GlobalContext> {
                 .map(|p| p.to_owned())
                 .unwrap_or_default()
         } else {
-            PathBuf::new()
+            std::env::home_dir().unwrap_or_default()
         };
 
         let gl_model = GlModel::new(data.papercraft(), &gl).unwrap();

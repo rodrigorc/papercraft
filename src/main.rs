@@ -253,6 +253,7 @@ impl easy_imgui_window::Application for Box<GlobalContext> {
             last_path,
             last_export: PathBuf::new(),
             last_export_filter: None,
+            dropped_file: None,
             error_message: None,
             confirmable_action: None,
             quit_requested: None,
@@ -284,6 +285,13 @@ impl easy_imgui_window::Application for Box<GlobalContext> {
         } = args;
 
         self.textures_to_delete.clear();
+
+        if let WindowEvent::DroppedFile(path) = _event
+            && is_model_file(&path)
+        {
+            self.dropped_file.get_or_insert(path);
+            window.ping_user_input();
+        }
 
         if let Some(new_title) = self.updated_title() {
             window.main_window().window().set_title(new_title);
@@ -471,6 +479,16 @@ enum FileAction {
     GeneratePrintable,
 }
 
+fn is_model_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["obj", "pdo", "stl", "gltf", "glb"]
+                .iter()
+                .any(|supported| ext.eq_ignore_ascii_case(supported))
+        })
+}
+
 impl FileAction {
     fn title(self) -> String {
         match self {
@@ -598,6 +616,7 @@ struct GlobalContext {
     last_path: PathBuf,
     last_export: PathBuf,
     last_export_filter: Option<easy_imgui_filechooser::FilterId>,
+    dropped_file: Option<PathBuf>,
     error_message: Option<String>,
     confirmable_action: Option<ConfirmableAction>,
     quit_requested: Option<WithConfirm>,
@@ -729,6 +748,7 @@ enum MenuAction {
     ToggleDocProperties { ignore_changes: bool },
     RepackIslands { alphabetically: bool },
     ToggleViewSetting(ViewSetting),
+    ImportDroppedModel(PathBuf),
 }
 
 // Returns `Some(true)` if "OK", `Some(false)`, if "Cancel" or not opened, `None` if opened.
@@ -983,6 +1003,23 @@ impl GlobalContext {
 
     fn build_ui(&mut self, ui: &Ui) -> Option<MenuAction> {
         let mut menu_action = self.build_menu_and_shortcuts(ui);
+        if menu_action.is_none()
+            && self.file_operation.is_none()
+            && self.file_dialog.is_none()
+            && self.confirmable_action.is_none()
+            && let Some(file_name) = self.dropped_file.take()
+        {
+            if self.data.modified {
+                self.open_confirmation_dialog(
+                    ui,
+                    &tr!("Import model"),
+                    &tr!("The model has not been saved, continue anyway?"),
+                    MenuAction::ImportDroppedModel(file_name),
+                );
+            } else {
+                self.file_operation = Some(FileOperation::new(FileAction::ImportModel, file_name));
+            }
+        }
         let font_sz = ui.get_font_size();
 
         // Toolbar is not needed in read-only mode
@@ -2643,6 +2680,12 @@ impl GlobalContext {
                     FileAction::ImportModel,
                 ));
                 open_file_dialog = true;
+            }
+            MenuAction::ImportDroppedModel(file_name) => {
+                if let Some(path) = file_name.parent() {
+                    path.clone_into(&mut self.last_path);
+                }
+                self.file_operation = Some(FileOperation::new(FileAction::ImportModel, file_name));
             }
             MenuAction::UpdateModel(WithConfirm::Requested) => {
                 self.open_confirmation_dialog(ui,

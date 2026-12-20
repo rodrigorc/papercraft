@@ -2729,7 +2729,7 @@ impl GlobalContext {
                     (self.last_path.as_path(), OsStr::new(""))
                 } else {
                     let last_path = self.last_export.parent().unwrap_or_else(|| Path::new(""));
-                    let last_file = self.last_export.file_name().unwrap_or_default();
+                    let last_file = self.last_export.file_stem().unwrap_or_default();
                     (last_path, last_file)
                 };
                 let mut chooser = filechooser::FileChooser::new();

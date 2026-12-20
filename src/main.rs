@@ -2591,8 +2591,7 @@ impl GlobalContext {
             MenuAction::Open(WithConfirm::Confirmed) => {
                 let mut chooser = filechooser::FileChooser::new();
                 let _ = chooser.set_path(&self.last_path);
-                chooser
-                    .add_flags(filechooser::Flags::SHOW_READ_ONLY | filechooser::Flags::MUST_EXIST);
+                chooser.add_flags(filechooser::Flags::SHOW_READ_ONLY);
                 chooser.add_filter(filters::craft());
                 chooser.add_filter(filters::all_files());
                 self.file_dialog = Some(FileDialog::new(
@@ -2864,8 +2863,18 @@ impl GlobalContext {
                             finish_file_dialog = true;
                         }
                         filechooser::Output::Ok => {
+                            let entered_path = self.normalize_path(&fd.chooser.full_path(None));
+                            // use entered file path to navigate to different dir
+                            if entered_path.is_dir() {
+                                let _ = fd.chooser.set_path(&entered_path);
+                                fd.chooser.set_file_name("");
+                                self.file_dialog = Some(fd);
+                                return;
+                            }
+
                             let file_format = fd.chooser.active_filter();
-                            let file = fd.chooser.full_path(filters::ext(file_format));
+                            let file = self.normalize_path(&fd.chooser.full_path(filters::ext(file_format)));
+
                             if let Some(path) = file.parent() {
                                 path.clone_into(&mut self.last_path);
                             }
@@ -2925,6 +2934,11 @@ impl GlobalContext {
                     }
                 });
         }
+    }
+
+    fn normalize_path(&mut self, path: &Path) -> PathBuf {
+        //trim whitespace and surrounding quotes (Windows copy-as-path).
+        PathBuf::from(path.to_string_lossy().trim().trim_matches(['"', '\'']))
     }
 
     fn thumbnail_loaded(
